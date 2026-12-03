@@ -1,0 +1,167 @@
+{
+ "split": "dev",
+ "seed_start": 20000,
+ "seed_end": 20499,
+ "seed_count_per_D": 500,
+ "densities": [
+  10,
+  25,
+  40
+ ],
+ "total_start_states": 1500,
+ "wall_s": 116.70034437498543,
+ "by_density": {
+  "10": {
+   "D": 10,
+   "n": 500,
+   "n_valid": 500,
+   "n_unsafe_ego_1_0": 0,
+   "p_valid": 1.0,
+   "p_valid_cp_lower_95": 0.9940264484836504,
+   "p_valid_cp_upper_95": 1.0,
+   "p_unsafe": 0.0,
+   "p_unsafe_cp_upper_95": 0.005973551516349557,
+   "insert_ok": 500,
+   "removed_hist": {
+    "0": 1,
+    "1": 480,
+    "2": 19
+   },
+   "unsafe_a_by_rho": {
+    "0.1": 0,
+    "0.2": 0,
+    "0.4": 0,
+    "0.6": 0,
+    "1.0": 0
+   },
+   "unsafe_b_by_rho": {
+    "0.1": 0,
+    "0.2": 0,
+    "0.4": 0,
+    "0.6": 0,
+    "1.0": 0
+   },
+   "density_start_mean": 9.7155,
+   "n_window_start_mean": 38.862,
+   "n_outside_start_mean": 0.10199999999999676,
+   "speed_start_mean": 23.569929009973468,
+   "t_reset_mean_s": 0.42103370023239406,
+   "warmup_check": {
+    "n": 500,
+    "v10_15": 23.644968314255564,
+    "v15_20": 23.603756159634674,
+    "pooled": 0.0017429566440164475,
+    "max_seed": 0.026688850019980073,
+    "n_seed_ok": 499,
+    "passed": true
+   }
+  },
+  "25": {
+   "D": 25,
+   "n": 500,
+   "n_valid": 500,
+   "n_unsafe_ego_1_0": 0,
+   "p_valid": 1.0,
+   "p_valid_cp_lower_95": 0.9940264484836504,
+   "p_valid_cp_upper_95": 1.0,
+   "p_unsafe": 0.0,
+   "p_unsafe_cp_upper_95": 0.005973551516349557,
+   "insert_ok": 500,
+   "removed_hist": {
+    "0": 0,
+    "1": 0,
+    "2": 500
+   },
+   "unsafe_a_by_rho": {
+    "0.1": 0,
+    "0.2": 0,
+    "0.4": 0,
+    "0.6": 0,
+    "1.0": 0
+   },
+   "unsafe_b_by_rho": {
+    "0.1": 0,
+    "0.2": 0,
+    "0.4": 0,
+    "0.6": 0,
+    "1.0": 0
+   },
+   "density_start_mean": 24.3015,
+   "n_window_start_mean": 97.206,
+   "n_outside_start_mean": 0.7939999999999969,
+   "speed_start_mean": 17.384283512850853,
+   "t_reset_mean_s": 1.0620085602595937,
+   "warmup_check": {
+    "n": 500,
+    "v10_15": 17.258828765064,
+    "v15_20": 17.32721785352627,
+    "pooled": 0.003962556752443588,
+    "max_seed": 0.04524432856277706,
+    "n_seed_ok": 498,
+    "passed": true
+   }
+  },
+  "40": {
+   "D": 40,
+   "n": 500,
+   "n_valid": 500,
+   "n_unsafe_ego_1_0": 0,
+   "p_valid": 1.0,
+   "p_valid_cp_lower_95": 0.9940264484836504,
+   "p_valid_cp_upper_95": 1.0,
+   "p_unsafe": 0.0,
+   "p_unsafe_cp_upper_95": 0.005973551516349557,
+   "insert_ok": 500,
+   "removed_hist": {
+    "0": 0,
+    "1": 0,
+    "2": 500
+   },
+   "unsafe_a_by_rho": {
+    "0.1": 0,
+    "0.2": 0,
+    "0.4": 0,
+    "0.6": 0,
+    "1.0": 0
+   },
+   "unsafe_b_by_rho": {
+    "0.1": 0,
+    "0.2": 0,
+    "0.4": 0,
+    "0.6": 0,
+    "1.0": 0
+   },
+   "density_start_mean": 38.901,
+   "n_window_start_mean": 155.604,
+   "n_outside_start_mean": 2.3959999999999866,
+   "speed_start_mean": 10.13619232395092,
+   "t_reset_mean_s": 1.6994535973481835,
+   "warmup_check": {
+    "n": 500,
+    "v10_15": 10.031016236340287,
+    "v15_20": 10.09989437595946,
+    "pooled": 0.006866516611710955,
+    "max_seed": 0.04654123785418332,
+    "n_seed_ok": 479,
+    "passed": true
+   }
+  }
+ },
+ "journal_machine": {
+  "machine": "Vladislavs-MacBook-Pro.local",
+  "os": "macOS-26.7.3-arm64-arm-64bit-Mach-O",
+  "cpu": "Apple M5 Pro",
+  "cores": 18,
+  "python": "3.14.7",
+  "numpy": "2.5.5",
+  "highway-env": "1.12.1",
+  "gymnasium": "1.4.0",
+  "commit (HEAD)": "3baaefe43cdac439ccdaf6ce79c5022ad4014bcb",
+  "PR head": "",
+  "fast_road": "enabled",
+  "OMP_NUM_THREADS": "1",
+  "MKL_NUM_THREADS": "1",
+  "OPENBLAS_NUM_THREADS": "1",
+  "VECLIB_MAXIMUM_THREADS": "1"
+ }
+}

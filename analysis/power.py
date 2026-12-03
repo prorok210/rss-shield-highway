@@ -20,13 +20,16 @@ What is and is not claimed:
 """
 import argparse
 import csv
+import json
+import math
 import sys
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 
-from analysis.binomial import (ALPHA, DELTA, boole_lower_bound, confirm_threshold, exceed_threshold,
-                               independent_product, power_confirm, power_exceed)
+from analysis.binomial import (ALPHA, DELTA, boole_lower_bound, confirm_threshold, cp_lower,
+                               exceed_threshold, independent_product, power_confirm, power_exceed)
 
 TARGET = 0.8
 DENSITIES = (10, 25, 40)
@@ -40,6 +43,10 @@ class DesignError(ValueError):
     """The reported number of correct-start episodes contradicts the design."""
 
 
+def _spec_densities(spec):
+    return tuple(int(d) for d in spec.get("densities", DENSITIES))
+
+
 @dataclass
 class PowerInput:
     """Episodes with a correct start per density for one hypothesis. The start state depends on
@@ -50,8 +57,9 @@ class PowerInput:
 
     def validate(self):
         n_nom = self.spec["n_nominal"]
-        if set(self.n_valid) != set(DENSITIES):
-            raise DesignError(f"{self.spec['name']}: n_valid is needed for D = {DENSITIES}, got {sorted(self.n_valid)}")
+        densities = _spec_densities(self.spec)
+        if set(self.n_valid) != set(densities):
+            raise DesignError(f"{self.spec['name']}: n_valid is needed for D = {densities}, got {sorted(self.n_valid)}")
         for D, n in self.n_valid.items():
             if int(n) != n or n < 0:
                 raise DesignError(f"{self.spec['name']}, D = {D}: n_valid = {n} is not an episode count")
@@ -61,14 +69,121 @@ class PowerInput:
         return self
 
 
+def specs_from_config(config_path):
+    """Load synchronized H1a / H1b assigned-episode specs from configs/main_series.json."""
+    cfg = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    test_cfg = cfg["scenario_sets"]["test"]
+    n_common = int(test_cfg["common_count"])
+    n_b2 = int(test_cfg["b2_count"])
+    if n_b2 < n_common:
+        raise DesignError(f"config test.b2_count ({n_b2}) < test.common_count ({n_common})")
+    n_units = int(cfg["n_units"])
+    n_h1a_rhos = len(cfg["rhos_h1a"])
+    densities = tuple(int(d) for d in cfg["densities"])
+    h1a = dict(H1A, n_nominal=n_common, checks_per_D=n_units * 2 * n_h1a_rhos, densities=densities)
+    h1b = dict(H1B, n_nominal=n_b2, checks_per_D=n_units, densities=densities)
+    return h1a, h1b
+
+
 def check_shared_seeds(h1a, h1b):
-    """The 1000 seeds of H1a are the first 1000 of the 1500 seeds of H1b: per density the correct
-    starts of H1a are a subset of those of H1b, and H1b cannot add more than 500 starts."""
-    for D in DENSITIES:
+    """The common test seeds of H1a are a prefix of the Baseline 2 test seeds of H1b: per density
+    the correct starts of H1a are a subset of those of H1b, and H1b cannot add more than
+    (n_nominal_h1b - n_nominal_h1a) starts."""
+    extra_max = int(h1b.spec["n_nominal"]) - int(h1a.spec["n_nominal"])
+    densities = _spec_densities(h1a.spec)
+    for D in densities:
         a, b = h1a.n_valid[D], h1b.n_valid[D]
-        if a > b or b - a > H1B["n_nominal"] - H1A["n_nominal"]:
+        if a > b or b - a > extra_max:
             raise DesignError(f"D = {D}: n_valid of H1a ({a}) and of H1b ({b}) are inconsistent with "
-                              f"shared seeds (first 1000 of 1500)")
+                              f"shared seeds (first {h1a.spec['n_nominal']} of {h1b.spec['n_nominal']})")
+
+
+def interval_min_power(spec, p_valid_by_D, n_assigned, *, risk=None, _cache=None):
+    """Exact worst-case Boole lower bound over every realized valid-start vector n_valid[D] in
+    [floor(n_assigned * p_valid_by_D[D]), n_assigned]. Guards against non-monotonic sawtooth drops
+    when exact Clopper-Pearson thresholds increment by 1."""
+    densities = _spec_densities(spec)
+    cache = {} if _cache is None else _cache
+    eff_risk = spec["risk"] if risk is None else risk
+    per_D_min = {}
+    worst_n = {}
+    for D in densities:
+        if p_valid_by_D[D] <= 0.0:
+            raise DesignError(f"D = {D}: p_valid must be positive, got {p_valid_by_D[D]}")
+        lo = int(math.floor(int(n_assigned) * float(p_valid_by_D[D])))
+        hi = int(n_assigned)
+        best_p = 2.0
+        best_n = lo
+        for n in range(lo, hi + 1):
+            key = (spec["kind"], eff_risk, n)
+            p1 = cache.get(key)
+            if p1 is None:
+                p1 = single_power(spec, n, eff_risk)
+                cache[key] = p1
+            if p1 < best_p:
+                best_p = p1
+                best_n = n
+        per_D_min[D] = best_p
+        worst_n[D] = best_n
+    powers = [per_D_min[D] for D in densities for _ in range(spec["checks_per_D"])]
+    return boole_lower_bound(powers), worst_n
+
+
+def required_assigned_count(spec, p_valid_by_D, *, target=TARGET, max_n=20_000,
+                            uniform_over_interval=True):
+    """Smallest assigned episode count N >= spec['n_nominal'] achieving Boole joint power >= target.
+    When `uniform_over_interval=True` (default), guarantees Boole joint power >= target for EVERY
+    realized valid-start count in [floor(N * p_valid_by_D[D]), N], avoiding discrete sawtooth traps."""
+    densities = _spec_densities(spec)
+    for D in densities:
+        if p_valid_by_D[D] <= 0.0:
+            raise DesignError(f"D = {D}: p_valid must be positive, got {p_valid_by_D[D]}")
+    cache = {}
+    for N in range(int(spec["n_nominal"]), int(max_n) + 1):
+        if uniform_over_interval:
+            bound, _ = interval_min_power(spec, p_valid_by_D, N, _cache=cache)
+            if bound >= target:
+                return N
+        else:
+            s_spec = dict(spec, n_nominal=N)
+            inp = PowerInput(s_spec, {D: int(math.floor(N * p_valid_by_D[D])) for D in densities}, "sizing")
+            if hypothesis_power(inp)["bound"] >= target:
+                return N
+    raise DesignError(f"{spec['name']}: could not reach target power {target} up to N = {max_n}")
+
+
+def conservative_start_projection(counts, h1a_spec=H1A, h1b_spec=H1B, *, alpha=ALPHA):
+    """Conservative one-sided Clopper-Pearson lower-bound projection of valid starts from dev/pilot."""
+    densities = _spec_densities(h1a_spec)
+    p_low = {D: float(cp_lower(counts[D][1], counts[D][0], alpha)) for D in densities}
+    n_a = {D: int(math.floor(h1a_spec["n_nominal"] * p_low[D])) for D in densities}
+    n_b = {D: int(math.floor(h1b_spec["n_nominal"] * p_low[D])) for D in densities}
+    src = (
+        f"conservative {100*(1-alpha):.0f}% one-sided Clopper-Pearson lower bound: "
+        + ", ".join(f"D = {D}: {counts[D][1]}/{counts[D][0]} -> p_low={p_low[D]:.4f}" for D in densities)
+    )
+    pa = PowerInput(h1a_spec, n_a, src)
+    pb = PowerInput(h1b_spec, n_b, src)
+    pa.validate()
+    pb.validate()
+    check_shared_seeds(pa, pb)
+    ra, rb = hypothesis_power(pa), hypothesis_power(pb)
+    min_a, worst_na = interval_min_power(h1a_spec, p_low, h1a_spec["n_nominal"])
+    min_b, worst_nb = interval_min_power(h1b_spec, p_low, h1b_spec["n_nominal"])
+    req_a = required_assigned_count(h1a_spec, p_low)
+    req_b = max(req_a, required_assigned_count(h1b_spec, p_low))
+    return {
+        "p_low": p_low,
+        "h1a": ra,
+        "h1b": rb,
+        "worst_case_interval_bound_h1a": float(min_a),
+        "worst_case_interval_n_h1a": worst_na,
+        "worst_case_interval_bound_h1b": float(min_b),
+        "worst_case_interval_n_h1b": worst_nb,
+        "required_assigned_h1a": req_a,
+        "required_assigned_h1b": req_b,
+        "expansion_needed": bool(req_a > h1a_spec["n_nominal"] or req_b > h1b_spec["n_nominal"]),
+    }
 
 
 def single_power(spec, n, risk=None):
@@ -84,10 +199,12 @@ def hypothesis_power(inp, risk=None):
     """Powers of one hypothesis from the realized correct-start counts."""
     inp.validate()
     spec = inp.spec
+    densities = _spec_densities(spec)
     per_D = {D: single_power(spec, n, risk) for D, n in inp.n_valid.items()}
-    powers = [per_D[D] for D in DENSITIES for _ in range(spec["checks_per_D"])]
+    powers = [per_D[D] for D in densities for _ in range(spec["checks_per_D"])]
     return dict(name=spec["name"], target=TARGET, risk=spec["risk"] if risk is None else risk,
                 n_nominal=spec["n_nominal"], n_valid=dict(inp.n_valid), source=inp.source,
+                densities=densities,
                 thresholds={D: threshold(spec, n) for D, n in inp.n_valid.items()},
                 single=per_D, checks=len(powers), bound=boole_lower_bound(powers),
                 product=independent_product(powers))
@@ -107,9 +224,10 @@ def simulate_joint_power(inp, n_sim, rng, icc=0.0, risk=None):
     density are independent. icc = 0: independent checks; icc -> 1: identical checks."""
     inp.validate()
     spec = inp.spec
+    densities = _spec_densities(spec)
     risk = spec["risk"] if risk is None else risk
     ok = np.ones(n_sim, bool)
-    for D in DENSITIES:
+    for D in densities:
         n, K = int(inp.n_valid[D]), spec["checks_per_D"]
         thr = threshold(spec, n)
         for i in range(n_sim):
@@ -142,13 +260,14 @@ def report(results, sims, extra):
          f"Risk threshold delta = {DELTA:.0%}, one-sided level alpha = {ALPHA}. Target power: {TARGET} for "
          "each hypothesis separately.", ""]
     for r in results:
+        densities = tuple(r.get("densities", DENSITIES))
         L += [f"## {r['name']}: {r['checks']} checks, planned true risk {r['risk']:.1%}", "",
               f"- target: {r['target']}",
               f"- nominal budget: {r['n_nominal']} episodes per check",
               f"- realized correct-start episodes per check (source: {r['source']}): "
-              + ", ".join(f"D = {D}: {r['n_valid'][D]}" for D in DENSITIES),
-              "- threshold from n_valid: " + ", ".join(f"D = {D}: {r['thresholds'][D]} events" for D in DENSITIES),
-              "- power of one check: " + ", ".join(f"D = {D}: {r['single'][D]:.4f}" for D in DENSITIES),
+              + ", ".join(f"D = {D}: {r['n_valid'][D]}" for D in densities),
+              "- threshold from n_valid: " + ", ".join(f"D = {D}: {r['thresholds'][D]} events" for D in densities),
+              "- power of one check: " + ", ".join(f"D = {D}: {r['single'][D]:.4f}" for D in densities),
               f"- **joint power, lower bound: {r['bound']:.3f}** - sampling assumption: none about the "
               "dependence between checks (Boole's inequality; the checks share scenarios)",
               f"- naive independent approximation (product of the powers of the checks): {r['product']:.3f} - "
@@ -164,10 +283,11 @@ def report(results, sims, extra):
 
 def main(argv=None):
     p = argparse.ArgumentParser(description="Power of H1a / H1b from correct-start episode counts")
-    p.add_argument("--starts", help="start-state table of the pilot (start_states.csv)")
-    p.add_argument("--n-valid-h1a", type=int, nargs=3, metavar=("D10", "D25", "D40"),
+    p.add_argument("--config", help="optional main_series.json to synchronize assigned test sizes")
+    p.add_argument("--starts", help="start-state table (dev_start_states.csv or pilot start_states.csv)")
+    p.add_argument("--n-valid-h1a", type=int, nargs="+",
                    help="realized correct-start episodes of the H1a checks per density")
-    p.add_argument("--n-valid-h1b", type=int, nargs=3, metavar=("D10", "D25", "D40"))
+    p.add_argument("--n-valid-h1b", type=int, nargs="+")
     p.add_argument("--simultaneous-target", type=float, default=TARGET)
     p.add_argument("--n-sim", type=int, default=2000)
     p.add_argument("--seed", type=int, default=7)
@@ -175,21 +295,29 @@ def main(argv=None):
     args = p.parse_args(argv)
     rng = np.random.default_rng(args.seed)
 
-    inputs = [(PowerInput(H1A, {D: H1A["n_nominal"] for D in DENSITIES}, "design: every start correct"),
-               PowerInput(H1B, {D: H1B["n_nominal"] for D in DENSITIES}, "design: every start correct"))]
+    h1a_spec, h1b_spec = specs_from_config(args.config) if args.config else (H1A, H1B)
+    densities = _spec_densities(h1a_spec)
+
+    inputs = [(PowerInput(h1a_spec, {D: h1a_spec["n_nominal"] for D in densities}, "design: every start correct"),
+               PowerInput(h1b_spec, {D: h1b_spec["n_nominal"] for D in densities}, "design: every start correct"),
+               None)]
     if args.n_valid_h1a and args.n_valid_h1b:
-        inputs.append((PowerInput(H1A, dict(zip(DENSITIES, args.n_valid_h1a)), "realized counts (command line)"),
-                       PowerInput(H1B, dict(zip(DENSITIES, args.n_valid_h1b)), "realized counts (command line)")))
-    extra = []
+        if len(args.n_valid_h1a) != len(densities) or len(args.n_valid_h1b) != len(densities):
+            raise DesignError(f"expected {len(densities)} density counts for D={densities}")
+        inputs.append((PowerInput(h1a_spec, dict(zip(densities, args.n_valid_h1a)), "realized counts (command line)"),
+                       PowerInput(h1b_spec, dict(zip(densities, args.n_valid_h1b)), "realized counts (command line)"),
+                       None))
     if args.starts:
         counts = read_start_counts(args.starts)
-        share = {D: counts[D][1] / counts[D][0] for D in DENSITIES}
-        src = (f"projection from the pilot start states {args.starts}: "
-               + ", ".join(f"D = {D}: {counts[D][1]} of {counts[D][0]} correct" for D in DENSITIES))
-        inputs.append((PowerInput(H1A, {D: int(np.floor(H1A["n_nominal"] * share[D])) for D in DENSITIES}, src),
-                       PowerInput(H1B, {D: int(np.floor(H1B["n_nominal"] * share[D])) for D in DENSITIES}, src)))
+        share = {D: counts[D][1] / counts[D][0] for D in densities}
+        src = (f"projection from the start states {args.starts}: "
+               + ", ".join(f"D = {D}: {counts[D][1]} of {counts[D][0]} correct" for D in densities))
+        cons = conservative_start_projection(counts, h1a_spec, h1b_spec)
+        inputs.append((PowerInput(h1a_spec, {D: int(np.floor(h1a_spec["n_nominal"] * share[D])) for D in densities}, src),
+                       PowerInput(h1b_spec, {D: int(np.floor(h1b_spec["n_nominal"] * share[D])) for D in densities}, src),
+                       cons))
     blocks = []
-    for a, b in inputs:
+    for a, b, cons in inputs:
         a.validate(), b.validate()
         check_shared_seeds(a, b)
         ra, rb = hypothesis_power(a), hypothesis_power(b)
@@ -204,11 +332,35 @@ def main(argv=None):
             f"**{sim:.4f}** ({'meets' if sim >= args.simultaneous_target else 'does not meet'} {args.simultaneous_target})",
             "- this condition is not part of the plan: the target of 0.8 applies to each hypothesis separately, and the "
             "sample sizes are not changed because of shared scenarios", ""]
+        if cons is not None:
+            ca, cb = cons["h1a"], cons["h1b"]
+            extra_block += [
+                "## Conservative 95% Clopper-Pearson lower-bound projection (pre-test sizing gate)", "",
+                "- one-sided 95% lower bound on p_valid(D): "
+                + ", ".join(f"D = {D}: {cons['p_low'][D]:.4f}" for D in densities),
+                f"- H1a conservative n_valid: "
+                + ", ".join(f"D = {D}: {ca['n_valid'][D]} (thr <= {ca['thresholds'][D]})" for D in densities)
+                + f" -> **Boole lower bound: {ca['bound']:.4f}** "
+                f"(uniform min over [floor(N*p_low), N]: **{cons['worst_case_interval_bound_h1a']:.4f}**, "
+                f"{'met' if cons['worst_case_interval_bound_h1a'] >= TARGET else 'NOT met'})",
+                f"- H1b conservative n_valid: "
+                + ", ".join(f"D = {D}: {cb['n_valid'][D]} (thr >= {cb['thresholds'][D]})" for D in densities)
+                + f" -> **Boole lower bound: {cb['bound']:.4f}** "
+                f"(uniform min over [floor(N*p_low), N]: **{cons['worst_case_interval_bound_h1b']:.4f}**, "
+                f"{'met' if cons['worst_case_interval_bound_h1b'] >= TARGET else 'NOT met'})",
+                f"- required assigned episodes for target {TARGET} uniformly across [floor(N*p_low), N]: "
+                f"H1a >= {cons['required_assigned_h1a']} (planned {h1a_spec['n_nominal']}), "
+                f"H1b >= {cons['required_assigned_h1b']} (planned {h1b_spec['n_nominal']}); "
+                f"pre-test list expansion needed: **{'YES' if cons['expansion_needed'] else 'NO'}**",
+                "- semantics: planned counts are fixed lists of assigned test episodes synchronized with "
+                "configs/main_series.json and analysis/design.py; no episodes are added after opening test.", ""]
         blocks.append(report([ra, rb], sims, extra_block))
     text = "\n".join(blocks)
     sys.stdout.write(text)
     if args.out:
-        with open(args.out, "w", encoding="utf-8") as fh:
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        with open(out_p, "w", encoding="utf-8") as fh:
             fh.write(text)
     return 0
 

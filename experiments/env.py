@@ -29,11 +29,15 @@ def start_state_path(root, D, seed):
 
 def reset_cached(env, seed, root):
     """reset(seed) through the start-state cache (README, item 2): the state after the warm-up and
-    the insertion is computed once per (D, seed) and reused by every policy, rho and mode."""
+    the insertion is computed once per (D, seed) and reused by every policy, rho and mode.
+    Writes atomically via a PID-scoped temporary file + os.replace so concurrent workers never
+    observe a partially written pickle."""
     path = start_state_path(root, env.config["D"], seed)
     if os.path.exists(path):
         return env.restore_start_state(path)
     obs, info = env.reset(seed=int(seed))
     os.makedirs(root, exist_ok=True)
-    env.save_start_state(path)
+    tmp = f"{path}.tmp.{os.getpid()}"
+    env.save_start_state(tmp)
+    os.replace(tmp, path)
     return obs, info

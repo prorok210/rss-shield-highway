@@ -1,0 +1,138 @@
+{
+ "plan_path": "configs/budget_probe_plan.json",
+ "plan_sha256": "eefafb2c02c42614acb280b0898a2aeab74be4bdf791e8f715caf03a9fddb00b",
+ "budget_steps": 100000,
+ "all_sufficient": false,
+ "gate_verdict": "FAIL_CONTINGENCY_TRIGGERED",
+ "wall_total_s": 3794.5671669580042,
+ "plot_path": "progress_curves.png",
+ "scope_of_conclusion": {
+  "direct_empirical_scope": "Strict verification of S_conv <= 85 000 applies directly to the five pre-registered configurations above (unit_seed = 42).",
+  "pre_series_gate_scope": "Because the panel stratifies across all three training families (Proposed / Mode B, Baseline 1 / Mode A base, Baseline 2), all three densities (D = 10, 25, 40), and the boundary/interior/conservative rho levels (0.4, 0.6, 1.0 s), passing all five serves as the pre-series gate for using the uniform 100 000-step budget across all 105 runs of the main series.",
+  "explicit_limitation": "Passing the five-run gate does not claim a mathematical guarantee of convergence for every untested (D, rho, seed) cell; every one of the 105 main-series runs still records its own val_history.csv and s_conv.json and reports per-cell S_conv compliance."
+ },
+ "contingency_rule_if_not_met": {
+  "no_selective_increase": "Training budget MUST NEVER be increased selectively for individual failing cells, arms, or seeds after inspecting probe results. All 105 main-series runs share one uniform budget B_train.",
+  "if_all_pass": "Keep uniform B_train = 100 000 decision steps (S_conv <= 85 000) for all 105 main-series runs.",
+  "if_late_or_rising": "If any probe configuration fails S_conv <= 85 000 due to late convergence (85 000 < S_conv <= 100 000) or a still-rising curve in [65 000; 100 000], execute a single uniform escalation to B_train = 200 000 decision steps (sufficiency threshold S_conv <= 185 000, VAL_EVERY = 5 000, VAL_WINDOW = 4) for ALL 105 main-series runs, re-run the identical five-configuration probe before launching the main series, and update the protocol and compute budget.",
+  "if_oscillatory_or_non_converged": "If any probe configuration fails due to >5% greedy-policy oscillation around a plateau, non-positive progress, or instability (or still fails after a single uniform escalation to 200 000 steps), halt launch of the main series, publish the full validation curves and diagnostics, and require an explicit pre-series protocol revision (uniform training/hyperparameter modification across all arms with a fresh full probe, or formal downgrade to fixed-budget comparison without asymptotic convergence claim) before opening dev/test."
+ },
+ "git": {
+  "commit": "3baaefe43cdac439ccdaf6ce79c5022ad4014bcb",
+  "commit_short": "3baaefe",
+  "branch": "fix/policy-identity-rho-sconv",
+  "dirty": true
+ },
+ "results": [
+  {
+   "probe_id": "probe_B_D10_rho0.4_s42",
+   "label": "Proposed (Mode B), D=10, rho=0.4",
+   "arm": "B",
+   "D": 10,
+   "rho": 0.4,
+   "unit_seed": 42,
+   "actual_steps": 100000,
+   "actual_updates": 99001,
+   "episodes": 501,
+   "model_sha256": "ab544b03c438a1e76a1bfc4c3c1f4ce4c550110936bba967c54b13a99a191021",
+   "weights_sha256": "cda4e6b27ddc44bed56759bfb25659538c40b9e6a1150a0b27f581d4ca800c0d",
+   "s_conv": {
+    "s_conv": 5000,
+    "budget_sufficient": true,
+    "status": "converged",
+    "x_max": 982.7929665865151,
+    "threshold": 933.6533182571893
+   },
+   "wall_s": 1650.9097579580266,
+   "buffer_ok": true
+  },
+  {
+   "probe_id": "probe_B_D25_rho0.6_s42",
+   "label": "Proposed (Mode B), D=25, rho=0.6",
+   "arm": "B",
+   "D": 25,
+   "rho": 0.6,
+   "unit_seed": 42,
+   "actual_steps": 100000,
+   "actual_updates": 99001,
+   "episodes": 501,
+   "model_sha256": "e4dabe1f2226068b3cfb2808f2c3f4858e6b4cc8a38224b87cf9ab04e290205f",
+   "weights_sha256": "23048d215a4c7532810aa742724b4cf67fa00bc43876ff8b970dc58505f141cb",
+   "s_conv": {
+    "s_conv": 5000,
+    "budget_sufficient": true,
+    "status": "converged",
+    "x_max": 712.3045193081678,
+    "threshold": 676.6892933427594
+   },
+   "wall_s": 2786.207304709009,
+   "buffer_ok": true
+  },
+  {
+   "probe_id": "probe_B_D40_rho1.0_s42",
+   "label": "Proposed (Mode B), D=40, rho=1.0",
+   "arm": "B",
+   "D": 40,
+   "rho": 1.0,
+   "unit_seed": 42,
+   "actual_steps": 100000,
+   "actual_updates": 99001,
+   "episodes": 501,
+   "model_sha256": "910e66c899820cc484fde4df26c8f58b32f2cd9f3fc7294b24b53610201fce97",
+   "weights_sha256": "720990a0628db5809bc9df60fcff54c7a25a3e3026f6cad1b07be8fc909c18a0",
+   "s_conv": {
+    "s_conv": 5000,
+    "budget_sufficient": true,
+    "status": "converged",
+    "x_max": 408.63632440601236,
+    "threshold": 388.20450818571175
+   },
+   "wall_s": 3753.297348082997,
+   "buffer_ok": true
+  },
+  {
+   "probe_id": "probe_B1_D25_s42",
+   "label": "Baseline 1 (Pure DQN, Rv), D=25",
+   "arm": "B1",
+   "D": 25,
+   "rho": null,
+   "unit_seed": 42,
+   "actual_steps": 100000,
+   "actual_updates": 99001,
+   "episodes": 2668,
+   "model_sha256": "54f507adf14f17bb734ada154d82b8f07b4f59b0ffc037d9dcdf8cbe17750ecf",
+   "weights_sha256": "d7a2d030dcf812fa666f7588f7dd299e4524df99a59e46f72bc026e15e175957",
+   "s_conv": {
+    "s_conv": null,
+    "budget_sufficient": false,
+    "status": "not_converged",
+    "x_max": 325.59400068857883,
+    "threshold": 309.31430065414986
+   },
+   "wall_s": 3232.4735886250855,
+   "buffer_ok": true
+  },
+  {
+   "probe_id": "probe_B2_D25_s42",
+   "label": "Baseline 2 (Reward Shaping, R_RS), D=25",
+   "arm": "B2",
+   "D": 25,
+   "rho": null,
+   "unit_seed": 42,
+   "actual_steps": 100000,
+   "actual_updates": 99001,
+   "episodes": 868,
+   "model_sha256": "6e3af9132fc2a5649b44ef5223600c62fa34475cf0d2645d7abb1b67cc1e6ec0",
+   "weights_sha256": "5e84395229f65f657e2dca61435f29a74eabcd61e5c3b5ed0a82afef48fa8371",
+   "s_conv": {
+    "s_conv": null,
+    "budget_sufficient": false,
+    "status": "not_converged",
+    "x_max": 656.4202796053962,
+    "threshold": 623.5992656251263
+   },
+   "wall_s": 2377.9010284579126,
+   "buffer_ok": true
+  }
+ ]
+}
