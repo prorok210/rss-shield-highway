@@ -1,0 +1,136 @@
+{
+  "schema_version": 1,
+  "name": "rss_shield_highway_main_series",
+  "protocol_doc": "docs/protocol/Протокол_исследования_RSS-фильтр.docx",
+  "densities": [10, 25, 40],
+  "rhos_all": [0.1, 0.2, 0.4, 0.6, 1.0],
+  "rhos_h23": [0.4, 0.6, 1.0],
+  "rhos_h1a": [0.6, 1.0],
+  "rhos_descriptive": [0.1, 0.2],
+  "training_seeds": [42, 101, 2024, 777, 999],
+  "n_units": 5,
+  "budget_steps": 100000,
+  "checkpoint_rule": "last_checkpoint_exact_budget_no_val_selection",
+  "checkpoint_rule_description": "Each training run executes to exactly budget_steps decision steps (episode capped at remaining budget, zero overshoot) and saves exclusively final_model.npz at step == budget_steps. Validation checkpoints never select or overwrite weights.",
+  "env_config": {
+    "lanes_count": 4,
+    "duration": 40,
+    "warmup": 20.0,
+    "insert_zone": 100.0,
+    "max_removed": 2
+  },
+  "shield_config": {
+    "name": "MAIN_SERIES",
+    "adjacent_lane_model": "observed",
+    "lc_prediction": "nominal",
+    "lateral_rule": "approach",
+    "zone": null
+  },
+  "dqn_hyperparameters": {
+    "n_obs": 86,
+    "n_act": 5,
+    "hidden": [256, 256],
+    "lr": 0.0005,
+    "gamma": 0.99,
+    "buffer_size": 50000,
+    "batch_size": 64,
+    "eps_start": 1.0,
+    "eps_end": 0.05,
+    "eps_steps": 20000,
+    "target_update": 1000,
+    "learning_starts": 1000,
+    "train_freq": 1,
+    "huber_delta": 1.0,
+    "max_grad_norm": 10.0
+  },
+  "arms": {
+    "B1": {
+      "label": "Baseline 1 (Pure DQN, Rv) -> frozen checkpoint reused across all rho in Mode A",
+      "reward_kind": "Rv",
+      "shield_on": false,
+      "n_training_runs": 15,
+      "mode_a_unit_template": "A:{D}:{unit_seed}",
+      "model_id_template": "B1:{D}:{unit_seed}",
+      "mode_a_obs_mapping": true,
+      "mode_a_eval_rhos": [0.1, 0.2, 0.4, 0.6, 1.0]
+    },
+    "B": {
+      "label": "Proposed (Mode B, DQN + MAIN_SERIES RSS shield, Rv) -> separate training run per (D, rho, seed)",
+      "reward_kind": "Rv",
+      "shield_on": true,
+      "n_training_runs": 75,
+      "unit_template": "B:{D}:{rho}:{unit_seed}",
+      "model_id_template": "B:{D}:{rho}:{unit_seed}",
+      "train_rhos": [0.1, 0.2, 0.4, 0.6, 1.0]
+    },
+    "B2": {
+      "label": "Baseline 2 (Reward Shaping, R_RS, no filter)",
+      "reward_kind": "RS",
+      "shield_on": false,
+      "n_training_runs": 15,
+      "unit_template": "B2:{D}:{unit_seed}",
+      "model_id_template": "B2:{D}:{unit_seed}"
+    }
+  },
+  "total_training_runs": 105,
+  "scenario_sets": {
+    "train": {
+      "base_seed": 1000000,
+      "stride_per_run": 100000,
+      "range_end_inclusive": 11499999,
+      "disjoint_across_runs": true
+    },
+    "validation": {
+      "start": 10000,
+      "count": 20,
+      "end_inclusive": 10019,
+      "every": 5000,
+      "window": 4,
+      "rel_threshold": 0.95,
+      "max_sufficient_step": 85000,
+      "exact_step": true,
+      "epsilon": 0.0
+    },
+    "dev": {
+      "start": 20000,
+      "count": 500,
+      "end_inclusive": 20499,
+      "role": "dev_start_audit, compromise rho selection (7.8), counterfactual audit (7.1), A-raw sensitivity (7.2), preliminary H1a check"
+    },
+    "test": {
+      "common_start": 100000,
+      "common_count": 1000,
+      "common_end_inclusive": 100999,
+      "b2_start": 100000,
+      "b2_count": 1500,
+      "b2_end_inclusive": 101499,
+      "count_semantics": "assigned_episodes_fixed_before_test",
+      "no_post_hoc_extension_after_test": true,
+      "dev_start_audit_summary": "runs/dev_start_audit/dev_start_summary.json",
+      "dev_start_audit_counts": {
+        "10": {"n": 500, "n_valid": 500, "p_valid_cp_lower_95": 0.994026},
+        "25": {"n": 500, "n_valid": 500, "p_valid_cp_lower_95": 0.994026},
+        "40": {"n": 500, "n_valid": 500, "p_valid_cp_lower_95": 0.994026}
+      },
+      "role_confirmatory": "Primary confirmatory checks H1a (60 checks), H1b (15 checks), H2 (M1, M2), H3a (M3), H3b (M4), control M5, secondary monotonicity and descriptive summaries",
+      "role_compromise_transfer": "Separate out-of-sample evaluation of J_test(rho*_dev(D)) for the compromise parameter frozen on dev; rho is NEVER re-selected on test"
+    },
+    "budget_probe_train": {
+      "base_seed": 20000000,
+      "stride_per_run": 100000,
+      "range_end_inclusive": 20499999,
+      "disjoint_from_main_series": true
+    }
+  },
+  "compromise_selection": {
+    "source_split": "dev",
+    "reselection_forbidden_on_test": true,
+    "no_inadmissible_fallback": true,
+    "candidate_rhos": [0.4, 0.6, 1.0],
+    "w_v": 0.7,
+    "w_j": 0.3,
+    "v_target": 30.0,
+    "jerk_ref": 10.0,
+    "tie_tol": 0.01
+  }
+}

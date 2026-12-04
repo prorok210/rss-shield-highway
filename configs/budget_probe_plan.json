@@ -1,0 +1,115 @@
+{
+  "schema_version": 1,
+  "title": "Pre-registered 100 000-step budget-sufficiency trial run panel (protocol 7.6.1, 7.7)",
+  "registered_before_execution": true,
+  "budget_steps": 100000,
+  "checkpoint_rule": "last_checkpoint_exact_budget_no_val_selection",
+  "env_config": {
+    "lanes_count": 4,
+    "duration": 40,
+    "warmup": 20.0,
+    "insert_zone": 100.0,
+    "max_removed": 2
+  },
+  "shield_config": "MAIN_SERIES",
+  "dqn_hyperparameters": {
+    "n_obs": 86,
+    "n_act": 5,
+    "hidden": [256, 256],
+    "lr": 0.0005,
+    "gamma": 0.99,
+    "buffer_size": 50000,
+    "batch_size": 64,
+    "eps_start": 1.0,
+    "eps_end": 0.05,
+    "eps_steps": 20000,
+    "target_update": 1000,
+    "learning_starts": 1000,
+    "train_freq": 1,
+    "huber_delta": 1.0,
+    "max_grad_norm": 10.0
+  },
+  "validation": {
+    "every": 5000,
+    "scenario_start": 10000,
+    "scenario_count": 20,
+    "window": 4,
+    "rel_threshold": 0.95,
+    "max_sufficient_step": 85000,
+    "exact_step": true,
+    "epsilon": 0.0
+  },
+  "configurations": [
+    {
+      "probe_id": "probe_B_D10_rho0.4_s42",
+      "arm": "B",
+      "label": "Proposed (Mode B), D=10, rho=0.4",
+      "D": 10,
+      "rho": 0.4,
+      "shield_on": true,
+      "reward_kind": "Rv",
+      "unit_seed": 42,
+      "train_seed_start": 20000000,
+      "rationale": "Sparse traffic (D=10), boundary rho = tau_eff = 0.4 s, highest speeds and widest maneuver freedom"
+    },
+    {
+      "probe_id": "probe_B_D25_rho0.6_s42",
+      "arm": "B",
+      "label": "Proposed (Mode B), D=25, rho=0.6",
+      "D": 25,
+      "rho": 0.6,
+      "shield_on": true,
+      "reward_kind": "Rv",
+      "unit_seed": 42,
+      "train_seed_start": 20100000,
+      "rationale": "Central cell of the primary H1a/H2/H3 grid (matches pilot cell D=25, rho=0.6)"
+    },
+    {
+      "probe_id": "probe_B_D40_rho1.0_s42",
+      "arm": "B",
+      "label": "Proposed (Mode B), D=40, rho=1.0",
+      "D": 40,
+      "rho": 1.0,
+      "shield_on": true,
+      "reward_kind": "Rv",
+      "unit_seed": 42,
+      "train_seed_start": 20200000,
+      "rationale": "Densest traffic (D=40) and most conservative shield (rho=1.0 s), strongest masking and semi-MDP intercepts"
+    },
+    {
+      "probe_id": "probe_B1_D25_s42",
+      "arm": "B1",
+      "label": "Baseline 1 (Pure DQN, Rv), D=25",
+      "D": 25,
+      "rho": null,
+      "shield_on": false,
+      "reward_kind": "Rv",
+      "unit_seed": 42,
+      "train_seed_start": 20300000,
+      "rationale": "Unshielded Pure DQN (Rv); frozen policies of Baseline 1 serve directly as Mode A"
+    },
+    {
+      "probe_id": "probe_B2_D25_s42",
+      "arm": "B2",
+      "label": "Baseline 2 (Reward Shaping, R_RS), D=25",
+      "D": 25,
+      "rho": null,
+      "shield_on": false,
+      "reward_kind": "RS",
+      "unit_seed": 42,
+      "train_seed_start": 20400000,
+      "rationale": "Unshielded Reward Shaping (R_RS with TTC and collision penalties, different reward scale and variance)"
+    }
+  ],
+  "scope_of_conclusion": {
+    "direct_empirical_scope": "Strict verification of S_conv <= 85 000 applies directly to the five pre-registered configurations above (unit_seed = 42).",
+    "pre_series_gate_scope": "Because the panel stratifies across all three training families (Proposed / Mode B, Baseline 1 / Mode A base, Baseline 2), all three densities (D = 10, 25, 40), and the boundary/interior/conservative rho levels (0.4, 0.6, 1.0 s), passing all five serves as the pre-series gate for using the uniform 100 000-step budget across all 105 runs of the main series.",
+    "explicit_limitation": "Passing the five-run gate does not claim a mathematical guarantee of convergence for every untested (D, rho, seed) cell; every one of the 105 main-series runs still records its own val_history.csv and s_conv.json and reports per-cell S_conv compliance."
+  },
+  "contingency_rule_if_not_met": {
+    "no_selective_increase": "Training budget MUST NEVER be increased selectively for individual failing cells, arms, or seeds after inspecting probe results. All 105 main-series runs share one uniform budget B_train.",
+    "if_all_pass": "Keep uniform B_train = 100 000 decision steps (S_conv <= 85 000) for all 105 main-series runs.",
+    "if_late_or_rising": "If any probe configuration fails S_conv <= 85 000 due to late convergence (85 000 < S_conv <= 100 000) or a still-rising curve in [65 000; 100 000], execute a single uniform escalation to B_train = 200 000 decision steps (sufficiency threshold S_conv <= 185 000, VAL_EVERY = 5 000, VAL_WINDOW = 4) for ALL 105 main-series runs, re-run the identical five-configuration probe before launching the main series, and update the protocol and compute budget.",
+    "if_oscillatory_or_non_converged": "If any probe configuration fails due to >5% greedy-policy oscillation around a plateau, non-positive progress, or instability (or still fails after a single uniform escalation to 200 000 steps), halt launch of the main series, publish the full validation curves and diagnostics, and require an explicit pre-series protocol revision (uniform training/hyperparameter modification across all arms with a fresh full probe, or formal downgrade to fixed-budget comparison without asymptotic convergence claim) before opening dev/test."
+  }
+}

@@ -20,7 +20,10 @@ tb_logs/
 # замеры sim/bench.py и кэш стартовых состояний (генерируются)
 sim/bench_*.json
 start_states/
+start_states_*/
 # пилот и обучение: модели .npz в git не кладутся
 runs/**/*.npz
 # полные журналы шагов пилота (сотни КБ): генерируются пилотом, в CI — артефакт
 runs/**/*_journal.csv
+# по-эпизодные логи обучения 100k-пробы (тысячи строк): генерируются budget-probe
+runs/budget_probe_100k/*/train_episodes.csv
