@@ -308,6 +308,17 @@ def main(argv=None):
             " (diagnostic: the pre-registered design completeness is not enforced)") + ".", "",
          intro, ""]
     if manifest_summary is not None:
+        gate_line = []
+        gs = manifest_summary.get("pre_series_gate")
+        if isinstance(gs, dict):
+            gsha = gs.get("probe_summary_sha256") or ""
+            gate_line = [
+                f"Pre-series gate verified: mode=`{gs.get('mode')}`, "
+                f"probe_verdict=`{gs.get('gate_verdict')}`, "
+                f"convergence_claim={gs.get('convergence_claim')}, "
+                f"terminal_stability_verified={gs.get('terminal_stability_verified')}, "
+                f"probe_summary_sha256=`{gsha[:12]}`.", "",
+            ]
         L += [
             f"Model manifest verified (`{args.manifest}`): checkpoint_rule=`{manifest_summary['checkpoint_rule']}`, "
             f"budget_steps={manifest_summary.get('budget_steps')}, "
@@ -319,6 +330,7 @@ def main(argv=None):
             f"(npz tensor weights verified={manifest_summary.get('weights_verified', 0)}), "
             f"config_sha256=`{manifest_summary.get('config_sha256')}`, "
             f"git_commit=`{manifest_summary.get('git_commit')}`.", "",
+            *gate_line,
             "### Trained unit to model hash binding (manifest)", "",
             table(
                 ["unit", "mode", "arm", "D", "rho_train", "unit_seed", "model_id",

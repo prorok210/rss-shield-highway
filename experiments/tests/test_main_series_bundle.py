@@ -13,11 +13,41 @@ from analysis.power import read_start_counts
 from experiments.dev_starts import run_dev_start_audit
 from experiments.dqn import DQN
 from experiments.main_series import (CHECKPOINT_RULE, DEFAULT_CONFIG, DEFAULT_PROBE_PLAN,
+                                     DEFAULT_PROBE_SUMMARY, PreSeriesGateError,
                                      build_training_catalog, evaluate_split, file_sha256,
                                      load_config, train_exact_budget, train_main_series,
-                                     weights_sha256)
+                                     verify_pre_series_probe_gate, weights_sha256)
 
 REPO = Path(__file__).resolve().parents[2]
+
+
+def _make_synthetic_pass_gate(tmp_path, budget_steps):
+    p = tmp_path / f"probe_pass_{budget_steps}.json"
+    payload = {
+        "budget_steps": int(budget_steps),
+        "all_sufficient": True,
+        "gate_verdict": "PASS",
+        "results": [
+            {
+                "probe_id": "synthetic_probe_1",
+                "actual_steps": int(budget_steps),
+                "buffer_ok": True,
+                "s_conv": {
+                    "s_conv": 10,
+                    "budget_sufficient": True,
+                    "status": "converged",
+                    "last_meets_threshold": True,
+                    "n_below_threshold_after_window": 0,
+                },
+            }
+        ],
+    }
+    p.write_text(json.dumps(payload), encoding="utf-8")
+    return dict(
+        mode="require_probe_pass",
+        probe_summary_path=str(p),
+        probe_plan_path=None,
+    )
 
 
 def test_main_series_catalog_has_105_runs_and_disjoint_seed_ranges():
@@ -127,6 +157,7 @@ def test_mini_main_series_end_to_end_manifest_mode_a_reuse_and_mode_b_independen
     mini_cfg["scenario_sets"]["test"] = dict(
         common_start=100_000, common_count=2, b2_start=100_000, b2_count=3,
     )
+    mini_cfg["pre_series_gate"] = _make_synthetic_pass_gate(tmp_path, budget_steps=30)
     cfg_path = tmp_path / "mini_config.json"
     cfg_path.write_text(json.dumps(mini_cfg), encoding="utf-8")
 
@@ -135,6 +166,12 @@ def test_mini_main_series_end_to_end_manifest_mode_a_reuse_and_mode_b_independen
     assert mpath.exists()
     assert manifest["total_completed_runs"] == 8
     assert manifest["checkpoint_rule"] == CHECKPOINT_RULE
+    assert manifest["pre_series_gate"]["passed"] is True
+    assert manifest["pre_series_gate"]["gate_verdict"] == "PASS"
+    # Per-run summary.json also records pre_series_gate (matches MAIN_SERIES_RUNBOOK.md)
+    first_sm = json.loads((run_root / "models" / manifest["models"][0]["run_id"] / "summary.json").read_text(encoding="utf-8"))
+    assert first_sm["pre_series_gate"]["passed"] is True
+    assert first_sm["pre_series_gate"]["gate_verdict"] == "PASS"
 
     # Resume check: re-running train_main_series skips already completed runs identically
     manifest2, _ = train_main_series(cfg_path, run_root, workers=1, allow_dirty=True)
@@ -162,9 +199,13 @@ def test_mini_main_series_end_to_end_manifest_mode_a_reuse_and_mode_b_independen
     spec = DesignSpec.from_config(cfg_path)
     with open(test_csv, newline="", encoding="utf-8") as fh:
         disk_test_rows = list(csv.DictReader(fh))
+    # Protocol diagnostic columns (TTC/collision penalties, abort_ignored, unsafe_start, n_removed) are preserved
+    for col in ("ttc_pen", "col_pen", "abort_ignored", "unsafe_start", "unsafe_start_lane", "n_removed"):
+        assert col in disk_test_rows[0]
     assert validate_design_completeness(disk_test_rows, spec) is None
     vsum = validate_model_manifest(disk_test_rows, manifest, spec, run_root=run_root, verify_files=True)
     assert vsum["verified"] is True
+    assert vsum["pre_series_gate"]["passed"] is True
     assert vsum["mode_a_unique_hashes"] == 2
     assert vsum["mode_b_unique_hashes"] == 4
     assert vsum["b2_unique_hashes"] == 2
@@ -224,6 +265,7 @@ def test_multiprocess_train_resume_corrupted_exclusion_b1_eval_and_npz_weights_v
         common_start=100_000, common_count=2, b2_start=100_000, b2_count=3,
     )
     mini_cfg["compromise_selection"]["candidate_rhos"] = [0.4, 1.0]
+    mini_cfg["pre_series_gate"] = _make_synthetic_pass_gate(tmp_path, budget_steps=20)
     cfg_path = tmp_path / "mini_mp.json"
     cfg_path.write_text(json.dumps(mini_cfg), encoding="utf-8")
 
@@ -284,3 +326,160 @@ def test_multiprocess_train_resume_corrupted_exclusion_b1_eval_and_npz_weights_v
     cfg_mut.write_text(json.dumps(mini_mut), encoding="utf-8")
     with pytest.raises(RuntimeError, match="config_sha256"):
         evaluate_split(cfg_mut, root_par, "dev", tmp_path / "should_fail.csv", workers=1)
+
+
+def test_train_refuses_saved_fail_contingency_triggered_probe_without_starting_training(tmp_path, capsys):
+    """train MUST explicitly fail on the saved FAIL_CONTINGENCY_TRIGGERED probe report
+    (even on a clean commit or with --allow-dirty) and create zero output artifacts."""
+    from experiments.main_series import main as ms_main
+
+    saved_probe = json.loads(DEFAULT_PROBE_SUMMARY.read_text(encoding="utf-8"))
+    assert saved_probe["gate_verdict"] == "FAIL_CONTINGENCY_TRIGGERED"
+    assert saved_probe["all_sufficient"] is False
+
+    out_dir = tmp_path / "blocked_main_series"
+    with pytest.raises(PreSeriesGateError, match="FAIL_CONTINGENCY_TRIGGERED"):
+        train_main_series(DEFAULT_CONFIG, out_dir, workers=1, allow_dirty=True)
+    assert not out_dir.exists()
+
+    rc = ms_main(["train", "--config", str(DEFAULT_CONFIG), "--out", str(out_dir)])
+    err = capsys.readouterr().err
+    assert rc == 2
+    assert "FAIL_CONTINGENCY_TRIGGERED" in err
+    assert "probe_B1_D25_s42" in err and "probe_B2_D25_s42" in err
+    assert "pending_approval" in err
+    assert not out_dir.exists()
+
+    # `train` has NO CLI flag to override or bypass the probe summary path
+    with pytest.raises(SystemExit) as exc_cli:
+        ms_main(["train", "--config", str(DEFAULT_CONFIG), "--out", str(out_dir),
+                 "--probe-summary", str(DEFAULT_PROBE_SUMMARY)])
+    assert exc_cli.value.code == 2
+    assert not out_dir.exists()
+
+    # `plan` remains usable for inspection and clearly reports gate=BLOCKED
+    rc_plan = ms_main(["plan", "--config", str(DEFAULT_CONFIG)])
+    out_plan = capsys.readouterr().out
+    assert rc_plan == 0
+    assert "gate=BLOCKED" in out_plan and "FAIL_CONTINGENCY_TRIGGERED" in out_plan
+
+
+def test_pre_series_probe_gate_guardrails(tmp_path):
+    """Verify fail-closed checks: missing report, out-of-repo path escape, tampered PASS / status /
+    buffer_ok / actual_steps, budget mismatch, plan hash/panel/budget mismatch, and strict approval
+    requirements for approved_fixed_budget_revision."""
+    cfg, _ = load_config(DEFAULT_CONFIG)
+
+    def _cfg_with_summary(path, **gate_extra):
+        c = json.loads(json.dumps(cfg))
+        c["pre_series_gate"]["probe_summary_path"] = str(path)
+        c["pre_series_gate"].update(gate_extra)
+        return c
+
+    # 1. Missing report and path escape outside repository root (require_in_repo=True)
+    with pytest.raises(PreSeriesGateError, match="escapes repository root"):
+        verify_pre_series_probe_gate(_cfg_with_summary(tmp_path / "outside.json"), require_in_repo=True)
+    with pytest.raises(PreSeriesGateError, match="not found"):
+        verify_pre_series_probe_gate(_cfg_with_summary(tmp_path / "missing.json"), require_in_repo=False)
+
+    # 2. Tampered verdict='PASS' while all_sufficient=False or a result failed
+    tampered = json.loads(DEFAULT_PROBE_SUMMARY.read_text(encoding="utf-8"))
+    tampered["gate_verdict"] = "PASS"
+    tampered_path = tmp_path / "tampered.json"
+    tampered_path.write_text(json.dumps(tampered), encoding="utf-8")
+    with pytest.raises(PreSeriesGateError, match="probe_B1_D25_s42"):
+        verify_pre_series_probe_gate(_cfg_with_summary(tampered_path), require_in_repo=False)
+
+    tampered["all_sufficient"] = True
+    tampered_path.write_text(json.dumps(tampered), encoding="utf-8")
+    with pytest.raises(PreSeriesGateError, match="probe_B1_D25_s42"):
+        verify_pre_series_probe_gate(_cfg_with_summary(tampered_path), require_in_repo=False)
+
+    # 2b. Tampered PASS with missing actual_steps, buffer_ok=False, or s_conv > max_sufficient_step
+    fake_pass = json.loads(DEFAULT_PROBE_SUMMARY.read_text(encoding="utf-8"))
+    fake_pass["gate_verdict"] = "PASS"
+    fake_pass["all_sufficient"] = True
+    for r in fake_pass["results"]:
+        r["s_conv"]["s_conv"] = 5000
+        r["s_conv"]["budget_sufficient"] = True
+        r["s_conv"]["status"] = "converged"
+    no_steps = json.loads(json.dumps(fake_pass))
+    del no_steps["results"][0]["actual_steps"]
+    p_nosteps = tmp_path / "no_steps.json"
+    p_nosteps.write_text(json.dumps(no_steps), encoding="utf-8")
+    with pytest.raises(PreSeriesGateError, match="actual_steps"):
+        verify_pre_series_probe_gate(_cfg_with_summary(p_nosteps), require_in_repo=False)
+
+    bad_buf = json.loads(json.dumps(fake_pass))
+    bad_buf["results"][0]["buffer_ok"] = False
+    p_badbuf = tmp_path / "bad_buf.json"
+    p_badbuf.write_text(json.dumps(bad_buf), encoding="utf-8")
+    with pytest.raises(PreSeriesGateError, match="buffer_ok=False"):
+        verify_pre_series_probe_gate(_cfg_with_summary(p_badbuf), require_in_repo=False)
+
+    late_step = json.loads(json.dumps(fake_pass))
+    late_step["results"][0]["s_conv"]["s_conv"] = 90_000  # > 85_000 in plan
+    p_late = tmp_path / "late_step.json"
+    p_late.write_text(json.dumps(late_step), encoding="utf-8")
+    with pytest.raises(PreSeriesGateError, match="s_conv=90000"):
+        verify_pre_series_probe_gate(_cfg_with_summary(p_late), require_in_repo=False)
+
+    # 2c. Terminal dip in a PASS probe sets terminal_stability_verified=False and convergence_claim=False
+    dip_pass = json.loads(json.dumps(fake_pass))
+    dip_pass["results"][2]["s_conv"]["last_meets_threshold"] = False
+    p_dip = tmp_path / "dip_pass.json"
+    p_dip.write_text(json.dumps(dip_pass), encoding="utf-8")
+    dip_info = verify_pre_series_probe_gate(_cfg_with_summary(p_dip), require_in_repo=False)
+    assert dip_info["passed"] is True
+    assert dip_info["terminal_stability_verified"] is False
+    assert dip_info["convergence_claim"] is False
+
+    # 3. Budget mismatch (e.g. trying to train at 200k with a 100k probe)
+    cfg_200k = json.loads(json.dumps(cfg))
+    cfg_200k["budget_steps"] = 200_000
+    with pytest.raises(PreSeriesGateError, match="does not match config budget_steps=200000"):
+        verify_pre_series_probe_gate(cfg_200k)
+
+    # 4. Dropped failing configurations from panel (caught against budget_probe_plan.json)
+    dropped = json.loads(DEFAULT_PROBE_SUMMARY.read_text(encoding="utf-8"))
+    dropped["gate_verdict"] = "PASS"
+    dropped["all_sufficient"] = True
+    dropped["results"] = [r for r in dropped["results"] if r["arm"] == "B"]
+    dropped_path = tmp_path / "dropped.json"
+    dropped_path.write_text(json.dumps(dropped), encoding="utf-8")
+    with pytest.raises(PreSeriesGateError, match="do not match registered panel"):
+        verify_pre_series_probe_gate(_cfg_with_summary(dropped_path), require_in_repo=False)
+
+    # 5. Plan SHA mismatch
+    bad_plan_sha = json.loads(DEFAULT_PROBE_SUMMARY.read_text(encoding="utf-8"))
+    bad_plan_sha["plan_sha256"] = "0" * 64
+    bad_plan_path = tmp_path / "bad_plan.json"
+    bad_plan_path.write_text(json.dumps(bad_plan_sha), encoding="utf-8")
+    with pytest.raises(PreSeriesGateError, match="plan_sha256"):
+        verify_pre_series_probe_gate(_cfg_with_summary(bad_plan_path), require_in_repo=False)
+
+    # 6. approved_fixed_budget_revision fails unless fully approved, at 100k, and bound to probe SHA-256
+    cfg_rev = json.loads(json.dumps(cfg))
+    cfg_rev["pre_series_gate"]["mode"] = "approved_fixed_budget_revision"
+    with pytest.raises(PreSeriesGateError, match="!= 'approved'"):
+        verify_pre_series_probe_gate(cfg_rev)
+
+    cfg_rev["pre_series_gate"]["protocol_revision"]["status"] = "approved"
+    with pytest.raises(PreSeriesGateError, match="approved_by"):
+        verify_pre_series_probe_gate(cfg_rev)
+
+    cfg_rev["pre_series_gate"]["protocol_revision"]["approved_by"] = "protocol_review"
+    cfg_rev["pre_series_gate"]["protocol_revision"]["approved_date"] = "2026-12-10"
+    cfg_rev["pre_series_gate"]["protocol_revision"]["approved_probe_summary_sha256"] = "f" * 64
+    with pytest.raises(PreSeriesGateError, match="approved_probe_summary_sha256"):
+        verify_pre_series_probe_gate(cfg_rev)
+
+    cfg_rev["pre_series_gate"]["protocol_revision"]["approved_probe_summary_sha256"] = file_sha256(
+        DEFAULT_PROBE_SUMMARY
+    )
+    info = verify_pre_series_probe_gate(cfg_rev)
+    assert info["passed"] is True
+    assert info["mode"] == "approved_fixed_budget_revision"
+    assert info["convergence_claim"] is False
+    assert info["terminal_stability_verified"] is False
+    assert info["gate_verdict"] == "FAIL_CONTINGENCY_TRIGGERED"

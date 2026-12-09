@@ -172,8 +172,81 @@ def test_validation_schedule_and_s_conv_guardrails():
         compute_s_conv([5000, 5000], [100.0, 110.0])
     with pytest.raises(ValueError):
         compute_s_conv([5000], [float("nan")])
+    with pytest.raises(ValueError):
+        compute_s_conv([5000, 10000], [100.0, 110.0], rel_threshold=float("nan"))
+    with pytest.raises(ValueError):
+        compute_s_conv([5000, 10000], [100.0, 110.0], rel_threshold=0.0)
+    with pytest.raises(ValueError):
+        compute_s_conv([5000.5, 10000.5], [100.0, 110.0])
+    with pytest.raises(ValueError):
+        compute_s_conv([5000], [[100.0]])
     one = compute_s_conv([5000], [420.0])
     assert one["status"] == "insufficient_checkpoints" and one["x_max"] == pytest.approx(420.0)
+    assert one["last_step"] == 5000 and one["last_delta_x"] == pytest.approx(420.0)
+    assert one["x_max_step"] == 5000 and one["last_meets_threshold"] is None
+
+
+def test_compute_s_conv_reports_terminal_progress_and_late_dips_on_saved_100k_probe():
+    """S_conv detects the first 4-point window >= 0.95*x_max without guaranteeing terminal stability;
+    on the saved 100k probe, D=40/rho=1.0 hits S_conv=5000 yet drops below threshold at 75k and 100k."""
+    import csv
+    import json
+    from collections import defaultdict
+    from pathlib import Path
+
+    probe_dir = Path(__file__).resolve().parents[2] / "runs" / "budget_probe_100k"
+    saved = json.loads((probe_dir / "s_conv_summary.json").read_text(encoding="utf-8"))
+    by_id = defaultdict(list)
+    with open(probe_dir / "val_history_all.csv", newline="", encoding="utf-8") as fh:
+        for row in csv.DictReader(fh):
+            by_id[row["probe_id"]].append(row)
+
+    results = {}
+    for rec in saved["results"]:
+        pid = rec["probe_id"]
+        rows = by_id[pid]
+        sc = compute_s_conv(
+            [int(r["step"]) for r in rows],
+            [float(r["delta_x_mean"]) for r in rows],
+        )
+        # Original saved S_conv result stays completely unchanged
+        assert sc["s_conv"] == rec["s_conv"]["s_conv"]
+        assert sc["status"] == rec["s_conv"]["status"]
+        assert sc["budget_sufficient"] == rec["s_conv"]["budget_sufficient"]
+        assert sc["x_max"] == pytest.approx(rec["s_conv"]["x_max"])
+        assert sc["threshold"] == pytest.approx(rec["s_conv"]["threshold"])
+        results[pid] = sc
+
+    # D=40, rho=1.0: early window [5k..20k] passes S_conv=5000, yet final 100k checkpoint is below threshold
+    d40 = results["probe_B_D40_rho1.0_s42"]
+    assert d40["s_conv"] == 5000
+    assert d40["last_step"] == 100_000
+    assert d40["last_delta_x"] == pytest.approx(387.0984536, abs=1e-4)
+    assert d40["last_delta_x"] < d40["threshold"]
+    assert d40["last_meets_threshold"] is False
+    assert d40["min_after_window_step"] == 75_000
+    assert d40["min_after_window_delta_x"] == pytest.approx(346.5144768, abs=1e-4)
+    assert d40["n_below_threshold_after_window"] == 2
+    assert d40["max_drop_after_peak_pct"] == pytest.approx(15.20, abs=0.02)
+
+    # D=10/rho=0.4 and D=25/rho=0.6 stay above threshold at 100k with zero post-window dips below 0.95*x_max
+    for pid in ("probe_B_D10_rho0.4_s42", "probe_B_D25_rho0.6_s42"):
+        assert results[pid]["s_conv"] == 5000
+        assert results[pid]["last_meets_threshold"] is True
+        assert results[pid]["n_below_threshold_after_window"] == 0
+
+    # Both unshielded baselines have late peaks followed by deep drops (not sustained growth)
+    b1 = results["probe_B1_D25_s42"]
+    assert b1["s_conv"] is None and b1["x_max_step"] == 90_000
+    assert b1["last_meets_threshold"] is False
+    assert b1["min_after_peak_step"] == 100_000
+    assert b1["max_drop_after_peak_pct"] > 50.0
+
+    b2 = results["probe_B2_D25_s42"]
+    assert b2["s_conv"] is None and b2["x_max_step"] == 85_000
+    assert b2["last_meets_threshold"] is False
+    assert b2["min_after_peak_step"] == 100_000
+    assert b2["max_drop_after_peak_pct"] > 14.0
 
 
 def test_train_exact_step_validation_mid_episode_and_bit_exact_invariance(tmp_path):

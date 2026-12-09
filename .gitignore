@@ -27,3 +27,5 @@ runs/**/*.npz
 runs/**/*_journal.csv
 # по-эпизодные логи обучения 100k-пробы (тысячи строк): генерируются budget-probe
 runs/budget_probe_100k/*/train_episodes.csv
+# артефакты основной серии (plan, 105 обучений, dev/test CSV, resume-состояние): в git не кладутся
+runs/main_series/

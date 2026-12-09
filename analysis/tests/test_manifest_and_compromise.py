@@ -731,3 +731,32 @@ def test_analysis_run_creates_missing_out_dir_verifies_config_sha_and_prints_uni
         "--boot", "5", "--boot-sens", "5", "--boot-diff", "10",
     ])
     assert rc_bad == 2
+
+
+def test_manifest_validates_pre_series_gate_when_present():
+    manifest, rows = _make_manifest_and_rows(SMALL)
+    manifest["pre_series_gate"] = {
+        "mode": "approved_fixed_budget_revision",
+        "passed": True,
+        "gate_verdict": "FAIL_CONTINGENCY_TRIGGERED",
+        "convergence_claim": False,
+        "terminal_stability_verified": False,
+        "budget_steps": 100_000,
+        "probe_summary_sha256": _sha("probe"),
+    }
+    res = validate_model_manifest(rows, manifest, SMALL)
+    assert res["pre_series_gate"]["passed"] is True
+    assert res["pre_series_gate"]["mode"] == "approved_fixed_budget_revision"
+    assert res["pre_series_gate"]["convergence_claim"] is False
+
+    for bad_gate, pattern in (
+        (None, "must be a dict"),
+        ({"mode": "require_probe_pass", "passed": False}, "passed=False"),
+        ({"mode": "bogus", "passed": True}, "invalid mode"),
+        ({"mode": "require_probe_pass", "passed": True, "budget_steps": 200_000}, "budget_steps=200000"),
+        ({"mode": "require_probe_pass", "passed": True, "probe_summary_sha256": "short"}, "invalid SHA-256"),
+    ):
+        m_bad = json.loads(json.dumps(manifest))
+        m_bad["pre_series_gate"] = bad_gate
+        with pytest.raises(DesignCompletenessError, match=pattern):
+            validate_model_manifest(rows, m_bad, SMALL)
