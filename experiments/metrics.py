@@ -226,18 +226,59 @@ class CutInTracker:
                 "has_cutin": bool(self.n_cutin > 0), "rho_cutin_eval": float(self.rho_eval)}
 
 
+def _tail_min(steps_arr: np.ndarray, x_arr: np.ndarray, start_idx: int) -> tuple[int | None, float | None]:
+    """Return `(step, delta_x)` of the minimum over `x_arr[start_idx:]`, or `(None, None)` if empty."""
+    if start_idx >= len(x_arr):
+        return None, None
+    tail = x_arr[start_idx:]
+    rel_idx = int(np.argmin(tail))
+    return int(steps_arr[start_idx + rel_idx]), float(tail[rel_idx])
+
+
+def _parse_positive_int_steps(steps: Sequence[int]) -> np.ndarray:
+    """Validate 1D sequence of positive integer checkpoint steps (rejecting bools/non-integral floats)."""
+    raw = list(steps)
+    out = []
+    for v in raw:
+        if isinstance(v, (bool, np.bool_)):
+            raise ValueError(f"step must be a positive integer, got bool {v!r}")
+        if isinstance(v, (int, np.integer)):
+            iv = int(v)
+        elif isinstance(v, (float, np.floating)):
+            fv = float(v)
+            if not np.isfinite(fv) or not fv.is_integer():
+                raise ValueError(f"step must be an exact integer, got {v!r}")
+            iv = int(fv)
+        else:
+            raise ValueError(f"step must be a positive integer, got {v!r}")
+        if iv <= 0:
+            raise ValueError(f"step must be positive, got {iv!r}")
+        out.append(iv)
+    return np.asarray(out, dtype=int)
+
+
 def compute_s_conv(steps: Sequence[int], delta_x_vals: Sequence[float], *, window: int = VAL_WINDOW,
                    rel_threshold: float = 0.95, max_sufficient_step: int = MAX_SUFFICIENT_STEP,
                    expected_interval: int | None = VAL_EVERY) -> dict[str, Any]:
     """S_conv: first validation check whose value and the next `window - 1` checks are at least
-    rel_threshold of their maximum (protocol 7.7).  Fewer than window checkpoints is explicitly
-    insufficient, never a silent convergence."""
-    if window <= 0:
+    rel_threshold of their maximum (protocol 7.7).
+
+    Important interpretation note: passing a 4-point window reports the *earliest* window above
+    `rel_threshold * x_max`; it does NOT guarantee absence of subsequent drops or that the
+    evaluated final checkpoint (`last_step`) stays above `threshold`. Terminal-checkpoint progress
+    and late-dip diagnostics are therefore reported alongside `s_conv`. Fewer than `window`
+    checkpoints is explicitly insufficient, never a silent convergence."""
+    if isinstance(window, bool) or window <= 0:
         raise ValueError(f"window must be positive, got {window!r}")
-    if expected_interval is not None and expected_interval <= 0:
+    if expected_interval is not None and (isinstance(expected_interval, bool) or expected_interval <= 0):
         raise ValueError(f"expected_interval must be positive, got {expected_interval!r}")
-    s_arr = np.asarray(steps, dtype=int)
+    if (isinstance(rel_threshold, bool) or not np.isfinite(rel_threshold)
+            or not (0.0 < float(rel_threshold) <= 1.0)):
+        raise ValueError(f"rel_threshold must be finite in (0, 1], got {rel_threshold!r}")
     x_arr = np.asarray(delta_x_vals, dtype=float)
+    if x_arr.ndim != 1:
+        raise ValueError(f"delta_x_vals must be 1D, got shape {x_arr.shape}")
+    s_arr = _parse_positive_int_steps(steps)
     if len(s_arr) != len(x_arr):
         raise ValueError("steps and delta_x_vals must have equal length")
     if len(x_arr) and not np.all(np.isfinite(x_arr)):
@@ -247,24 +288,76 @@ def compute_s_conv(steps: Sequence[int], delta_x_vals: Sequence[float], *, windo
             raise ValueError("steps must be strictly increasing")
         if expected_interval is not None and np.any(np.diff(s_arr) != expected_interval):
             raise ValueError(f"steps must be spaced by {expected_interval}")
+
+    last_step = int(s_arr[-1]) if len(s_arr) else None
+    last_dx = float(x_arr[-1]) if len(x_arr) else None
+    peak_idx = int(np.argmax(x_arr)) if len(x_arr) else None
+    x_max = float(x_arr[peak_idx]) if peak_idx is not None else None
+    x_max_step = int(s_arr[peak_idx]) if peak_idx is not None else None
+
+    base = {
+        "s_conv": None,
+        "budget_sufficient": False,
+        "status": "insufficient_checkpoints",
+        "x_max": x_max,
+        "x_max_step": x_max_step,
+        "threshold": None,
+        "last_step": last_step,
+        "last_delta_x": last_dx,
+        "last_rel_to_max": None,
+        "last_meets_threshold": None,
+        "min_after_peak_step": None,
+        "min_after_peak_delta_x": None,
+        "max_drop_after_peak_pct": None,
+        "min_after_window_step": None,
+        "min_after_window_delta_x": None,
+        "n_below_threshold_after_window": None,
+    }
     if len(s_arr) < window:
-        return {"s_conv": None, "budget_sufficient": False, "status": "insufficient_checkpoints",
-                "x_max": float(np.max(x_arr)) if len(x_arr) else None}
-    x_max = float(np.max(x_arr))
-    if x_max <= 0.0:
-        return {"s_conv": None, "budget_sufficient": False, "status": "non_positive_progress",
-                "x_max": x_max}
-    threshold = rel_threshold * x_max
+        return base
+    if x_max is None or x_max <= 0.0:
+        return dict(base, status="non_positive_progress", last_meets_threshold=False)
+
+    threshold = float(float(rel_threshold) * x_max)
     s_conv = None
+    hit_idx = None
     for i in range(0, len(x_arr) - window + 1):
         if np.all(x_arr[i:i + window] >= threshold):
             s_conv = int(s_arr[i])
+            hit_idx = i
             break
     sufficient = (s_conv is not None) and (s_conv <= max_sufficient_step)
-    return {"s_conv": s_conv, "budget_sufficient": sufficient,
-            "status": "converged" if sufficient else
-                      ("late_convergence" if s_conv is not None else "not_converged"),
-            "x_max": x_max, "threshold": float(threshold)}
+
+    min_after_peak_step, min_after_peak_dx = _tail_min(s_arr, x_arr, peak_idx + 1)
+    max_drop_after_peak_pct = (
+        float(100.0 * (x_max - min_after_peak_dx) / x_max)
+        if min_after_peak_dx is not None else None
+    )
+
+    if hit_idx is not None:
+        post_win_start = hit_idx + window
+        min_after_window_step, min_after_window_dx = _tail_min(s_arr, x_arr, post_win_start)
+        n_below_after_window = int(np.sum(x_arr[post_win_start:] < threshold))
+    else:
+        min_after_window_step, min_after_window_dx = None, None
+        n_below_after_window = None
+
+    return dict(
+        base,
+        s_conv=s_conv,
+        budget_sufficient=sufficient,
+        status=("converged" if sufficient else
+                ("late_convergence" if s_conv is not None else "not_converged")),
+        threshold=threshold,
+        last_rel_to_max=float(last_dx / x_max),
+        last_meets_threshold=bool(last_dx >= threshold),
+        min_after_peak_step=min_after_peak_step,
+        min_after_peak_delta_x=min_after_peak_dx,
+        max_drop_after_peak_pct=max_drop_after_peak_pct,
+        min_after_window_step=min_after_window_step,
+        min_after_window_delta_x=min_after_window_dx,
+        n_below_threshold_after_window=n_below_after_window,
+    )
 
 
 @dataclass

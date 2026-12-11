@@ -4,19 +4,49 @@
 (протокол, §7.6–§7.9, §8), структуру 105 обучений, списки сидов, правило сохранения
 последнего чекпойнта и привязку каждой обученной единицы к SHA-256 конкретной модели.
 
-## 1. Фиксация кода и конфигурации
+> **Текущий статус допуска к обучению: ЗАБЛОКИРОВАНО (`FAIL_CONTINGENCY_TRIGGERED`).**
+> Предсерийная 100 000-шаговая проба ([`runs/budget_probe_100k/s_conv_summary.json`](../runs/budget_probe_100k/s_conv_summary.json))
+> не прошла ворота сходимости (`Baseline 1` и `Baseline 2` дали поздние пики с последующими просадками `−51.8 %` и `−14.8 %`;
+> у `Proposed` при `D = 40, ρ = 1.0` отмечены поздние просадки на `75k` и на последней точке `100k` ниже порога `0.95·x_max`).
+> По ветке `if_oscillatory_or_non_converged` плана `configs/budget_probe_plan.json` запуск основной серии остановлен,
+> вариант увеличения бюджета до `200 000` шагов исключён, а на согласование вынесен один вариант ревизии протокола:
+> **сравнение всех плеч при едином фиксированном бюджете `100 000` шагов без утверждения о сходимости конечных политик**
+> (`configs/main_series.json:pre_series_gate.protocol_revision.status = "pending_approval"`).
+> Команда `experiments.main_series train` **программно отказывает в запуске** до согласования и фиксации нового плана.
 
-- Конфигурация основной серии: `configs/main_series.json`
-- Предсерийная проба бюджета: `configs/budget_probe_plan.json`
-- Режим работы `train`: по умолчанию `experiments.main_series train` **отклоняет запуск при
-  наличии незафиксированных изменений в git** (`dirty=True`) и записывает точный `HEAD` коммита
-  и `config_sha256` в `manifest.json` и каждый `summary.json`.
-- Перед запуском основной серии фиксируется чистый коммит (и аннотированный тег, например
-  `main-series-launch`), проверяемый командой:
+## 1. Фиксация кода, конфигурации и предсерийного гейта
+
+- Конфигурация основной серии: `configs/main_series.json` (секция `pre_series_gate` управляет допуском к обучению).
+- Предсерийная проба бюджета: план `configs/budget_probe_plan.json` и сохранённый отчёт `runs/budget_probe_100k/s_conv_summary.json`.
+- **Программная проверка предсерийных ворот в `train` (`verify_pre_series_probe_gate`):**
+  - Перед созданием любых каталогов и стартом воркеров `experiments.main_series train` проверяет:
+    1. существование и целостность `s_conv_summary.json`, совпадение `budget_steps` с `configs/main_series.json`,
+       совпадение `plan_sha256` и полного состава 5 конфигураций с `configs/budget_probe_plan.json`;
+    2. в текущем режиме `pre_series_gate.mode = "require_probe_pass"` — строгое выполнение `gate_verdict == "PASS"`,
+       `all_sufficient == true` и `budget_sufficient == true` по всем конфигурациям панели.
+  - Флага командной строки для обхода проверки пробы нет. На сохранённом отчёте со статусом
+    `FAIL_CONTINGENCY_TRIGGERED` команда `train` **явно завершается с кодом выхода `2` даже на чистом коммите**,
+    не создавая выходной каталог и не запуская обучение.
+  - Разблокировка обучения после согласования ревизии «фиксированный бюджет `100 000` шагов без утверждения о сходимости»
+    выполняется только отдельным чистым коммитом в `configs/main_series.json`:
+    `pre_series_gate.mode = "approved_fixed_budget_revision"`, `protocol_revision.status = "approved"`,
+    заполненные `approved_by`, `approved_date` и `approved_probe_summary_sha256` (SHA-256 файла
+    `runs/budget_probe_100k/s_conv_summary.json`).
+- **Проверка чистоты git:** после прохождения гейта `train` также отклоняет запуск при наличии
+  незафиксированных изменений в git (`dirty = True`) и записывает точный `HEAD` коммита, `config_sha256`
+  и сведения о гейте `pre_series_gate` в `manifest.json` и каждый `summary.json`.
+- **Фиксация после согласования нового плана:** точный чистый коммит (и аннотированный тег, например
+  `main-series-launch`), итоговая конфигурация `configs/main_series.json` (`config_sha256`) и команды
+  запуска фиксируются **после** согласования ревизии протокола и **до** запуска обучения.
+  **Фактический манифест весов (`manifest.json`, `models_manifest.csv`) формируется после выполнения обучения, а не до него.**
+
+Проверка текущего состояния плана и явного отказа `train` (без запуска обучения):
 
 ```bash
 git rev-parse HEAD && git status --short
-python -m experiments.main_series plan --config configs/main_series.json --out runs/main_series/plan
+.venv/bin/python -m experiments.main_series plan --config configs/main_series.json
+# Ожидаемый результат на текущем отчёте FAIL_CONTINGENCY_TRIGGERED: код выхода 2, каталог не создаётся
+.venv/bin/python -m experiments.main_series train --config configs/main_series.json --out runs/main_series_gate_check
 ```
 
 ## 2. Каталог 105 обучений и структура сидов
@@ -74,29 +104,47 @@ python -m experiments.main_series plan --config configs/main_series.json --out r
      для каждой комбинации `(D, ρ, seed)` с каноническим форматом `B_D{D}_rho{rho}_s{seed}` (`rho ∈ {0.1, 0.2, 0.4, 0.6, 1.0}`);
   4. единый для всего манифеста `budget_steps` (запрет выборочного увеличения бюджета), точное завершение `actual_steps == budget_steps`, `checkpoint_rule`, полноту манифеста, совпадение `config_sha256` с `configs/main_series.json`, отсутствие выхода `checkpoint_path` за пределы `run_root` и перехэширование как файлов `.npz`, так и тензоров `q0..qN` на диске.
 
-## 4. Команды запуска (полный цикл)
+## 4. Команды запуска (полный цикл с учётом статуса пробы)
 
 Все команды выполняются из корня репозитория `rss-shield-highway` при активированном `.venv`
 (на macOS долгие расчёты запускаются под `caffeinate -i`):
 
+### Этапы 0–2 (выполнены до согласования ревизии протокола)
+
 ```bash
-# 0. Обязательная верификация фильтра и ускорителя (до обучения)
+# 0. Обязательная верификация фильтра и ускорителя (до обучения) — ВЫПОЛНЕНО
 PYTHON=.venv/bin/python ./run_all.sh
 .venv/bin/python -m pytest -q sim/test_fast_road.py
 .venv/bin/python sim/bench.py fast 40
 
-# 1. Аудит стартовых состояний dev и пересчёт мощности H1a / H1b (до открытия test)
+# 1. Аудит стартовых состояний dev и пересчёт мощности H1a / H1b (до открытия test) — ВЫПОЛНЕНО
 .venv/bin/python -m experiments.main_series audit-dev-starts \
     --config configs/main_series.json --out runs/dev_start_audit --workers 12
 .venv/bin/python -m analysis.power --config configs/main_series.json \
     --starts runs/dev_start_audit/dev_start_states.csv \
     --out runs/dev_start_audit/dev_power.md
 
-# 2. Предсерийный пробный запуск 100 000 шагов (ворота достаточности бюджета, до основной серии)
+# 2. Предсерийный пробный запуск 100 000 шагов (ворота достаточности бюджета) — ВЫПОЛНЕНО: FAIL_CONTINGENCY_TRIGGERED
 caffeinate -i .venv/bin/python -m experiments.main_series budget-probe \
     --plan configs/budget_probe_plan.json --out runs/budget_probe_100k --workers 5
 
-# 3. Фиксация каталога 105 запусков и обучение основной серии (с поддержкой дозапуска)
+# 2а. Проверка явного отказа train на сохранённом отчёте FAIL_CONTINGENCY_TRIGGERED (без запуска обучения; код выхода 2)
+.venv/bin/python -m experiments.main_series train \
+    --config configs/main_series.json --out runs/main_series_gate_check
+```
+
+### Этапы 3–6 (ЗАБЛОКИРОВАНЫ до согласования нового плана и фиксации чистого коммита)
+
+Выполняются **только после** согласования ревизии протокола (фиксированный бюджет `100 000` шагов
+без утверждения о сходимости), внесения параметров согласования в `configs/main_series.json`
+(`pre_series_gate.mode = "approved_fixed_budget_revision"`, `status = "approved"`,
+`approved_by`, `approved_date`, `approved_probe_summary_sha256`) и фиксации точного чистого коммита
+(`git rev-parse HEAD` и `config_sha256`). Фактический манифест весов (`manifest.json`, `models_manifest.csv`)
+формируется по завершении шага 3 (после обучения, а не до него).
+
+```bash
+# 3. Фиксация каталога 105 запусков и обучение основной серии (после согласования и чистого коммита;
+#    по завершении создаются runs/main_series/manifest.json и models_manifest.csv)
 .venv/bin/python -m experiments.main_series plan --config configs/main_series.json --out runs/main_series/plan
 caffeinate -i .venv/bin/python -m experiments.main_series train \
     --config configs/main_series.json --out runs/main_series --workers 12

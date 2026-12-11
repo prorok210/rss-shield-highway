@@ -46,13 +46,26 @@ from experiments.runner import run_episode  # noqa: E402
 REPO = Path(__file__).resolve().parents[1]
 DEFAULT_CONFIG = REPO / "configs" / "main_series.json"
 DEFAULT_PROBE_PLAN = REPO / "configs" / "budget_probe_plan.json"
+DEFAULT_PROBE_SUMMARY = REPO / "runs" / "budget_probe_100k" / "s_conv_summary.json"
 CHECKPOINT_RULE = "last_checkpoint_exact_budget_no_val_selection"
+VALID_GATE_MODES = ("require_probe_pass", "approved_fixed_budget_revision")
+GATE_PASS_VERDICT = "PASS"
+APPROVED_REVISION_STATUS = "approved"
+FIXED_BUDGET_100K_OPTION = "fixed_budget_100k_no_convergence_claim"
+FIXED_BUDGET_100K_STEPS = 100_000
+
+
+class PreSeriesGateError(RuntimeError):
+    """Raised when main-series training is blocked by the pre-series budget probe gate."""
+
 
 MAIN_EPISODE_COLUMNS = (
     "mode", "D", "rho", "unit", "unit_seed", "episode_seed",
     "model_id", "checkpoint_path", "model_sha256", "weights_sha256",
-    "correct_start", "rho_cls", "crashed", "crash_category", "h1_event",
-    "steps", "E", "intercept", "takeover", "abort", "fallback",
+    "correct_start", "unsafe_start", "unsafe_start_lane", "n_removed",
+    "rho_cls", "crashed", "crash_category", "crash_intercept", "crash_sup_active", "crash_rear",
+    "h1_event", "steps", "E", "intercept", "takeover", "abort", "abort_ignored", "fallback",
+    "ttc_events", "ttc_pen", "col_pen",
     "N_att", "N_blocked", "N_busy", "N_no_lane", "N_att_int",
     "N_exec", "N_exec_int", "N_exec_other", "masked", "R_int",
     "v_eff", "jerk_rms", "jerk_rms_smooth", "jerk_jumps", "shield_cfg",
@@ -65,7 +78,9 @@ MANIFEST_CSV_COLUMNS = (
     "run_index", "run_id", "arm", "unit", "model_id", "D", "rho_train", "unit_seed",
     "train_seed_start", "budget_steps", "actual_steps", "actual_updates", "episodes",
     "checkpoint_rule", "checkpoint_path", "model_sha256", "weights_sha256",
-    "s_conv", "s_conv_status", "budget_sufficient", "git_commit",
+    "s_conv", "s_conv_status", "budget_sufficient",
+    "last_delta_x", "last_meets_threshold", "n_below_threshold_after_window",
+    "git_commit",
 )
 
 
@@ -219,7 +234,7 @@ def prewarm_validation_cache(densities, scenario_ids, cache_dir, env_config=None
 
 def train_exact_budget(run_spec, out_dir, val_cache_dir, *, env_config=None, dqn_hyperparameters=None,
                        val_cfg=None, save_model=True, verify_buffer=True, config_sha256=None,
-                       log_fn=None):
+                       gate_info=None, log_fn=None):
     """Train one DQN unit to EXACTLY `budget_steps` decision steps with exact-step validation.
 
     Last-checkpoint rule (`last_checkpoint_exact_budget_no_val_selection`):
@@ -372,6 +387,7 @@ def train_exact_budget(run_spec, out_dir, val_cache_dir, *, env_config=None, dqn
         "run_id": run_id,
         "run_spec": run_spec,
         "config_sha256": config_sha256,
+        "pre_series_gate": gate_info,
         "checkpoint_rule": CHECKPOINT_RULE,
         "checkpoint_path": ckpt_rel,
         "model_sha256": m_sha,
@@ -515,8 +531,6 @@ def run_budget_probe(plan_path, out_dir, *, workers=5, cache_dir=None, save_mode
             raise ValueError(f"no probe configurations match {sorted(wanted)}")
 
     budget = int(plan["budget_steps"] if budget_override is None else budget_override)
-    for c in configs:
-        c = dict(c)
     run_specs = [dict(c, run_id=c["probe_id"], budget_steps=budget) for c in configs]
 
     vc = dict(plan["validation"])
@@ -613,19 +627,257 @@ def run_budget_probe(plan_path, out_dir, *, workers=5, cache_dir=None, save_mode
     return combined_sconv
 
 
+# ---------------------------------------------------------------------- pre-series probe gate
+def _resolve_gate_path(raw_path, label, *, require_in_repo=True):
+    p = Path(raw_path)
+    resolved = p.resolve() if p.is_absolute() else (REPO / p).resolve()
+    if require_in_repo and not resolved.is_relative_to(REPO.resolve()):
+        raise PreSeriesGateError(
+            f"{label} escapes repository root {REPO}: {raw_path!r} -> {resolved}"
+        )
+    return resolved
+
+
+def _read_json_object(path, label):
+    if not path.exists():
+        raise PreSeriesGateError(f"{label} not found at {path}")
+    try:
+        obj = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise PreSeriesGateError(f"cannot read {label} {path}: {exc}") from exc
+    if not isinstance(obj, dict):
+        raise PreSeriesGateError(f"{label} {path} must be a JSON object, got {type(obj).__name__}")
+    return obj
+
+
+def _parse_strict_positive_int(value, label):
+    if isinstance(value, bool) or value is None:
+        raise PreSeriesGateError(f"{label} must be a positive integer, got {value!r}")
+    if isinstance(value, int):
+        iv = value
+    elif isinstance(value, float):
+        if not np.isfinite(value) or not value.is_integer():
+            raise PreSeriesGateError(f"{label} must be an exact integer, got {value!r}")
+        iv = int(value)
+    else:
+        raise PreSeriesGateError(f"{label} must be a positive integer, got {value!r}")
+    if iv <= 0:
+        raise PreSeriesGateError(f"{label} must be positive, got {iv!r}")
+    return iv
+
+
+def verify_pre_series_probe_gate(cfg, *, require_in_repo=True):
+    """Enforce the pre-series budget probe gate strictly from `cfg["pre_series_gate"]`.
+
+    Modes in `cfg["pre_series_gate"]["mode"]` (defaults to `"require_probe_pass"` when omitted):
+      * `"require_probe_pass"`: requires an existing probe summary with `gate_verdict == "PASS"`,
+        `all_sufficient is True`, all entries passing `budget_sufficient`, `status == "converged"`,
+        `s_conv <= max_sufficient_step`, `buffer_ok != False`, exact `actual_steps == budget_steps`,
+        and (unless `probe_plan_path` is explicitly null) matching `plan_sha256`, `budget_steps`,
+        and full panel coverage against `budget_probe_plan.json`.
+      * `"approved_fixed_budget_revision"`: permitted ONLY after explicit protocol-revision
+        approval is committed in `configs/main_series.json` (`protocol_revision.status == "approved"`,
+        `proposed_option == "fixed_budget_100k_no_convergence_claim"`, `budget_steps == 100 000`,
+        non-empty `approved_by` / `approved_date`, and `approved_probe_summary_sha256` matching the
+        saved probe summary on disk), still enforcing uniform `budget_steps` and plan integrity.
+
+    Raises `PreSeriesGateError` (subclass of `RuntimeError`) whenever training is not allowed.
+    """
+    gate_cfg = cfg.get("pre_series_gate")
+    if gate_cfg is None:
+        gate_cfg = {}
+    if not isinstance(gate_cfg, dict):
+        raise PreSeriesGateError(
+            f"invalid pre_series_gate section in config: expected dict, got {type(gate_cfg).__name__}"
+        )
+
+    mode = str(gate_cfg.get("mode", "require_probe_pass")).strip()
+    if mode not in VALID_GATE_MODES:
+        raise PreSeriesGateError(
+            f"unsupported pre_series_gate.mode={mode!r}; expected one of {VALID_GATE_MODES}"
+        )
+
+    raw_summary = gate_cfg.get("probe_summary_path", DEFAULT_PROBE_SUMMARY)
+    if not raw_summary:
+        raise PreSeriesGateError("pre_series_gate.probe_summary_path is empty")
+    summary_path = _resolve_gate_path(
+        raw_summary, "pre_series_gate.probe_summary_path", require_in_repo=require_in_repo
+    )
+    summary = _read_json_object(summary_path, "pre-series probe summary")
+    summary_sha = file_sha256(summary_path)
+
+    cfg_budget = _parse_strict_positive_int(cfg.get("budget_steps"), "config.budget_steps")
+    probe_budget = _parse_strict_positive_int(
+        summary.get("budget_steps"), f"{summary_path}:budget_steps"
+    )
+    if probe_budget != cfg_budget:
+        raise PreSeriesGateError(
+            f"pre-series probe budget_steps={probe_budget} does not match config "
+            f"budget_steps={cfg_budget} ({summary_path})"
+        )
+
+    results = summary.get("results")
+    if not isinstance(results, list) or not results or not all(isinstance(r, dict) for r in results):
+        raise PreSeriesGateError(
+            f"pre-series probe summary {summary_path} must contain a non-empty list of result dicts"
+        )
+
+    # Default to DEFAULT_PROBE_PLAN when key is omitted (fail-closed); explicit null is allowed in tests.
+    raw_plan = gate_cfg["probe_plan_path"] if "probe_plan_path" in gate_cfg else DEFAULT_PROBE_PLAN
+    plan_sha_verified = None
+    plan_max_sufficient_step = None
+    if raw_plan is not None:
+        if not raw_plan:
+            raise PreSeriesGateError("pre_series_gate.probe_plan_path is empty")
+        plan_path = _resolve_gate_path(
+            raw_plan, "pre_series_gate.probe_plan_path", require_in_repo=require_in_repo
+        )
+        plan_obj = _read_json_object(plan_path, "pre-series probe plan")
+        actual_plan_sha = file_sha256(plan_path)
+        recorded_plan_sha = str(summary.get("plan_sha256") or "").strip().lower()
+        if recorded_plan_sha != actual_plan_sha:
+            raise PreSeriesGateError(
+                f"pre-series probe summary {summary_path} plan_sha256={recorded_plan_sha!r} "
+                f"does not match {plan_path} ({actual_plan_sha})"
+            )
+        plan_budget = _parse_strict_positive_int(
+            plan_obj.get("budget_steps"), f"{plan_path}:budget_steps"
+        )
+        if plan_budget != probe_budget:
+            raise PreSeriesGateError(
+                f"pre-series probe summary budget_steps={probe_budget} does not match "
+                f"probe plan budget_steps={plan_budget} ({plan_path})"
+            )
+        plan_val = plan_obj.get("validation")
+        if isinstance(plan_val, dict) and plan_val.get("max_sufficient_step") is not None:
+            plan_max_sufficient_step = _parse_strict_positive_int(
+                plan_val["max_sufficient_step"], f"{plan_path}:validation.max_sufficient_step"
+            )
+        expected_ids = [c.get("probe_id") for c in (plan_obj.get("configurations") or []) if isinstance(c, dict)]
+        actual_ids = [r.get("probe_id") for r in results]
+        if not expected_ids or set(actual_ids) != set(expected_ids) or len(actual_ids) != len(expected_ids):
+            raise PreSeriesGateError(
+                f"pre-series probe summary {summary_path} configurations {actual_ids} "
+                f"do not match registered panel {expected_ids} in {plan_path}"
+            )
+        plan_sha_verified = actual_plan_sha
+
+    verdict = str(summary.get("gate_verdict") or "").strip()
+    all_sufficient = summary.get("all_sufficient")
+    failed_items = []
+    terminal_stable = True
+    for r in results:
+        pid = r.get("probe_id", "<unknown>")
+        r_steps = _parse_strict_positive_int(
+            r.get("actual_steps"), f"probe entry {pid!r}:actual_steps"
+        )
+        if r_steps != probe_budget:
+            raise PreSeriesGateError(
+                f"pre-series probe entry {pid!r} has actual_steps={r_steps} "
+                f"!= probe budget_steps={probe_budget}"
+            )
+        if r.get("buffer_ok") is False:
+            failed_items.append(f"{pid} (buffer_ok=False)")
+            continue
+        sc = r.get("s_conv") if isinstance(r.get("s_conv"), dict) else {}
+        sc_step = sc.get("s_conv")
+        sc_status = sc.get("status")
+        step_ok = (
+            isinstance(sc_step, int) and not isinstance(sc_step, bool) and sc_step > 0
+            and (plan_max_sufficient_step is None or sc_step <= plan_max_sufficient_step)
+        )
+        if sc.get("budget_sufficient") is not True or sc_status != "converged" or not step_ok:
+            failed_items.append(
+                f"{pid} (status={sc_status!r}, s_conv={sc_step!r})"
+            )
+        if sc.get("last_meets_threshold") is False or (sc.get("n_below_threshold_after_window") or 0) > 0:
+            terminal_stable = False
+
+    rev = gate_cfg.get("protocol_revision")
+    rev_dict = rev if isinstance(rev, dict) else {}
+
+    if mode == "require_probe_pass":
+        if verdict != GATE_PASS_VERDICT or all_sufficient is not True or failed_items:
+            rev_status = rev_dict.get("status", "none")
+            rev_opt = rev_dict.get("proposed_option")
+            failed_desc = ", ".join(failed_items) if failed_items else "none listed"
+            raise PreSeriesGateError(
+                f"Refusing to start main-series training: pre-series probe gate did not pass "
+                f"(report={summary_path}, gate_verdict={verdict!r}, all_sufficient={all_sufficient!r}, "
+                f"failed=[{failed_desc}], protocol_revision={rev_status!r}"
+                f"{f', proposed_option={rev_opt!r}' if rev_opt else ''}). "
+                f"Main-series launch is blocked until either a fresh probe passes with {GATE_PASS_VERDICT!r} "
+                f"or an approved protocol revision is committed in config; no training was started."
+            )
+        convergence_claim = bool(terminal_stable)
+    else:
+        # mode == "approved_fixed_budget_revision"
+        rev_status = str(rev_dict.get("status") or "").strip()
+        proposed_opt = str(rev_dict.get("proposed_option") or "").strip()
+        approved_by = str(rev_dict.get("approved_by") or "").strip()
+        approved_date = str(rev_dict.get("approved_date") or "").strip()
+        approved_sha = str(rev_dict.get("approved_probe_summary_sha256") or "").strip().lower()
+        if rev_status != APPROVED_REVISION_STATUS:
+            raise PreSeriesGateError(
+                f"Refusing to start main-series training under approved_fixed_budget_revision: "
+                f"protocol_revision.status={rev_status!r} != {APPROVED_REVISION_STATUS!r} "
+                f"(report={summary_path}, gate_verdict={verdict!r})."
+            )
+        if proposed_opt != FIXED_BUDGET_100K_OPTION:
+            raise PreSeriesGateError(
+                f"Refusing to start main-series training: unsupported approved proposed_option="
+                f"{proposed_opt!r}; expected {FIXED_BUDGET_100K_OPTION!r}."
+            )
+        if cfg_budget != FIXED_BUDGET_100K_STEPS:
+            raise PreSeriesGateError(
+                f"Refusing to start main-series training: {FIXED_BUDGET_100K_OPTION!r} requires "
+                f"uniform budget_steps={FIXED_BUDGET_100K_STEPS}, got {cfg_budget}."
+            )
+        if not approved_by or not approved_date:
+            raise PreSeriesGateError(
+                "Refusing to start main-series training: approved_fixed_budget_revision requires "
+                "non-empty protocol_revision.approved_by and protocol_revision.approved_date."
+            )
+        if approved_sha != summary_sha:
+            raise PreSeriesGateError(
+                f"Refusing to start main-series training: approved_probe_summary_sha256="
+                f"{approved_sha!r} does not match {summary_path} ({summary_sha})."
+            )
+        convergence_claim = False
+
+    return {
+        "mode": mode,
+        "passed": True,
+        "convergence_claim": convergence_claim,
+        "terminal_stability_verified": bool(terminal_stable and not failed_items),
+        "probe_summary_path": str(summary_path),
+        "probe_summary_sha256": summary_sha,
+        "probe_plan_sha256": plan_sha_verified,
+        "gate_verdict": verdict,
+        "all_sufficient": bool(all_sufficient is True),
+        "budget_steps": probe_budget,
+        "protocol_revision": rev_dict,
+    }
+
+
 # ---------------------------------------------------------------------- main-series train / manifest
-def write_manifest(out_root, cfg, cfg_sha, run_summaries):
+def write_manifest(out_root, cfg, cfg_sha, run_summaries, *, gate_info=None):
     """Write machine-readable manifest.json and models_manifest.csv binding every unit to SHA-256."""
     out_root = Path(out_root)
+    out_resolved = out_root.resolve()
     gs = git_state()
     records = []
     for sm in sorted(run_summaries, key=lambda x: int(x["run_spec"]["run_index"])):
         sp = sm["run_spec"]
         ckpt = sm["checkpoint_path"]
-        try:
-            ckpt_rel = str(Path(ckpt).resolve().relative_to(out_root.resolve())) if ckpt else ""
-        except ValueError:
-            ckpt_rel = ckpt
+        canonical_rel = Path("models") / sp["run_id"] / "final_model.npz"
+        if ckpt:
+            try:
+                ckpt_rel = str(Path(ckpt).resolve().relative_to(out_resolved))
+            except ValueError:
+                ckpt_rel = str(canonical_rel) if (out_resolved / canonical_rel).exists() else ckpt
+        else:
+            ckpt_rel = ""
         records.append({
             "run_index": int(sp["run_index"]),
             "run_id": sp["run_id"],
@@ -647,6 +899,9 @@ def write_manifest(out_root, cfg, cfg_sha, run_summaries):
             "s_conv": sm["s_conv"].get("s_conv"),
             "s_conv_status": sm["s_conv"].get("status"),
             "budget_sufficient": bool(sm["s_conv"].get("budget_sufficient")),
+            "last_delta_x": sm["s_conv"].get("last_delta_x"),
+            "last_meets_threshold": sm["s_conv"].get("last_meets_threshold"),
+            "n_below_threshold_after_window": sm["s_conv"].get("n_below_threshold_after_window"),
             "git_commit": sm["git"]["commit"],
         })
 
@@ -657,6 +912,7 @@ def write_manifest(out_root, cfg, cfg_sha, run_summaries):
         "budget_steps": int(cfg["budget_steps"]),
         "total_expected_runs": int(cfg["total_training_runs"]),
         "total_completed_runs": len(records),
+        "pre_series_gate": gate_info,
         "git": gs,
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "models": records,
@@ -686,7 +942,7 @@ def _is_valid_completed_run(spec, rdir, cfg_sha):
         return None
     if (sm.get("run_spec") or {}).get("budget_steps") != spec["budget_steps"]:
         return None
-    if sm.get("config_sha256") is not None and sm.get("config_sha256") != cfg_sha:
+    if sm.get("config_sha256") != cfg_sha:
         return None
     if file_sha256(ckpt) != sm.get("model_sha256"):
         return None
@@ -702,26 +958,28 @@ def _is_valid_completed_run(spec, rdir, cfg_sha):
 def _train_worker(payload):
     for v in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
         os.environ[v] = "1"
-    spec, run_dir, val_cache, env_cfg, dqn_cfg, val_cfg, cfg_sha = payload
+    spec, run_dir, val_cache, env_cfg, dqn_cfg, val_cfg, cfg_sha, gate_info = payload
     return train_exact_budget(
         spec, run_dir, val_cache,
         env_config=env_cfg, dqn_hyperparameters=dqn_cfg, val_cfg=val_cfg,
-        save_model=True, verify_buffer=True, config_sha256=cfg_sha,
+        save_model=True, verify_buffer=True, config_sha256=cfg_sha, gate_info=gate_info,
     )
 
 
 def train_main_series(config_path, out_root, *, workers=1, run_ids=None, allow_dirty=False,
                       budget_override=None, env_override=None, val_override=None, dqn_override=None):
+    cfg, cfg_sha = load_config(config_path)
+    if budget_override is not None:
+        cfg = dict(cfg, budget_steps=int(budget_override))
+        cfg_sha = hashlib.sha256(json.dumps(cfg, sort_keys=True).encode("utf-8")).hexdigest()
+    gate_info = verify_pre_series_probe_gate(cfg, require_in_repo=not allow_dirty)
+
     gs = git_state()
     if gs["dirty"] and not allow_dirty:
         raise RuntimeError(
             "Refusing to run main-series training on a dirty git working tree; "
             "commit changes or pass --allow-dirty explicitly."
         )
-    cfg, cfg_sha = load_config(config_path)
-    if budget_override is not None:
-        cfg = dict(cfg, budget_steps=int(budget_override))
-        cfg_sha = hashlib.sha256(json.dumps(cfg, sort_keys=True).encode("utf-8")).hexdigest()
     catalog = build_training_catalog(cfg)
     if run_ids:
         wanted = set(run_ids)
@@ -755,7 +1013,7 @@ def train_main_series(config_path, out_root, *, workers=1, run_ids=None, allow_d
         if valid_sm is not None:
             summaries.append(valid_sm)
             continue
-        todo.append((spec, str(rdir), str(val_cache), env_cfg, dqn_cfg, vc, cfg_sha))
+        todo.append((spec, str(rdir), str(val_cache), env_cfg, dqn_cfg, vc, cfg_sha, gate_info))
 
     if todo:
         n_workers = min(max(1, int(workers)), len(todo))
@@ -777,7 +1035,7 @@ def train_main_series(config_path, out_root, *, workers=1, run_ids=None, allow_d
         if valid_sm is not None:
             summaries.append(valid_sm)
 
-    return write_manifest(out_root, cfg, cfg_sha, summaries)
+    return write_manifest(out_root, cfg, cfg_sha, summaries, gate_info=gate_info)
 
 
 # ---------------------------------------------------------------------- evaluation with manifest SHA-256
@@ -797,8 +1055,11 @@ def _episode_row(mode, D, rho, unit, unit_seed, ep_seed, model_rec, c):
     for k in MAIN_EPISODE_COLUMNS:
         if k not in r and k in c:
             r[k] = c[k]
-    for k in ("correct_start", "crashed", "h1_event", "completed", "survived"):
-        r[k] = int(bool(c[k]))
+    for k in ("correct_start", "unsafe_start", "unsafe_start_lane", "crashed",
+              "crash_intercept", "crash_sup_active", "crash_rear",
+              "h1_event", "completed", "survived"):
+        if k in c:
+            r[k] = int(bool(c[k]))
     r["crash_category"] = c["crash_category"] or ""
     return r
 
@@ -1085,11 +1346,19 @@ def main(argv=None):
         cfg, cfg_sha = load_config(args.config)
         catalog = build_training_catalog(cfg)
         gs = git_state()
+        try:
+            gate_info = verify_pre_series_probe_gate(cfg)
+            gate_status = {"allowed": True, **gate_info}
+            gate_label = f"ALLOWED (mode={gate_info['mode']}, verdict={gate_info['gate_verdict']})"
+        except PreSeriesGateError as exc:
+            gate_status = {"allowed": False, "error": str(exc)}
+            gate_label = f"BLOCKED ({exc})"
         payload = {
             "git": gs,
             "config_path": str(args.config),
             "config_sha256": cfg_sha,
             "checkpoint_rule": CHECKPOINT_RULE,
+            "pre_series_gate": gate_status,
             "total_training_runs": len(catalog),
             "runs": catalog,
         }
@@ -1105,7 +1374,7 @@ def main(argv=None):
                             "train_seed_end_exclusive", "budget_steps"),
             )
         print(f"Main-series plan: {len(catalog)} training runs | commit={gs['commit']} "
-              f"(dirty={gs['dirty']}) | config_sha256={cfg_sha}")
+              f"(dirty={gs['dirty']}) | config_sha256={cfg_sha} | gate={gate_label}")
         return 0
 
     if args.cmd == "audit-dev-starts":
@@ -1131,10 +1400,14 @@ def main(argv=None):
         return 0
 
     if args.cmd == "train":
-        manifest, mpath = train_main_series(
-            args.config, args.out, workers=args.workers, run_ids=args.run_ids,
-            allow_dirty=args.allow_dirty,
-        )
+        try:
+            manifest, mpath = train_main_series(
+                args.config, args.out, workers=args.workers, run_ids=args.run_ids,
+                allow_dirty=args.allow_dirty,
+            )
+        except PreSeriesGateError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
         print(f"trained {manifest['total_completed_runs']}/{manifest['total_expected_runs']} -> {mpath}")
         return 0
 

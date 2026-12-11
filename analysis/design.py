@@ -581,6 +581,40 @@ def validate_model_manifest(rows, manifest, spec=DesignSpec(), *, run_root=None,
                 f"manifest config_sha256={got_cfg_sha} != expected config SHA-256 {exp_cfg_sha}"
             )
 
+    verified_gate = None
+    if "pre_series_gate" in manifest:
+        gate = manifest["pre_series_gate"]
+        if not isinstance(gate, dict):
+            raise DesignCompletenessError(
+                f"manifest pre_series_gate must be a dict, got {type(gate).__name__}"
+            )
+        if gate.get("passed") is not True:
+            raise DesignCompletenessError(
+                f"manifest pre_series_gate.passed={gate.get('passed')!r} != True"
+            )
+        g_mode = str(gate.get("mode", "")).strip()
+        if g_mode not in ("require_probe_pass", "approved_fixed_budget_revision"):
+            raise DesignCompletenessError(
+                f"manifest pre_series_gate has invalid mode={g_mode!r}"
+            )
+        if gate.get("budget_steps") is not None:
+            g_budget = _parse_int(gate["budget_steps"], "manifest.pre_series_gate.budget_steps")
+            if g_budget != manifest_budget:
+                raise DesignCompletenessError(
+                    f"manifest pre_series_gate.budget_steps={g_budget} != manifest budget_steps={manifest_budget}"
+                )
+        g_sha = None
+        if gate.get("probe_summary_sha256") is not None:
+            g_sha = parse_sha256(gate["probe_summary_sha256"], "manifest.pre_series_gate.probe_summary_sha256")
+        verified_gate = {
+            "mode": g_mode,
+            "passed": True,
+            "gate_verdict": gate.get("gate_verdict"),
+            "convergence_claim": gate.get("convergence_claim"),
+            "terminal_stability_verified": gate.get("terminal_stability_verified"),
+            "probe_summary_sha256": g_sha,
+        }
+
     n_models = len(manifest["models"])
     if manifest.get("total_completed_runs") is not None:
         tot_comp = _parse_int(manifest["total_completed_runs"], "manifest.total_completed_runs")
@@ -827,6 +861,7 @@ def validate_model_manifest(rows, manifest, spec=DesignSpec(), *, run_root=None,
         "budget_steps": manifest_budget,
         "config_sha256": manifest.get("config_sha256"),
         "git_commit": (manifest.get("git") or {}).get("commit"),
+        "pre_series_gate": verified_gate,
         "n_units_verified": len(referenced_units),
         "mode_a_unique_hashes": len({next(iter(h)) for h in mode_a_hashes_by_D_seed.values()}),
         "mode_b_unique_hashes": len(mode_b_hashes),

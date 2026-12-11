@@ -12,6 +12,19 @@
   "budget_steps": 100000,
   "checkpoint_rule": "last_checkpoint_exact_budget_no_val_selection",
   "checkpoint_rule_description": "Each training run executes to exactly budget_steps decision steps (episode capped at remaining budget, zero overshoot) and saves exclusively final_model.npz at step == budget_steps. Validation checkpoints never select or overwrite weights.",
+  "pre_series_gate": {
+    "mode": "require_probe_pass",
+    "probe_summary_path": "runs/budget_probe_100k/s_conv_summary.json",
+    "probe_plan_path": "configs/budget_probe_plan.json",
+    "protocol_revision": {
+      "status": "pending_approval",
+      "proposed_option": "fixed_budget_100k_no_convergence_claim",
+      "approved_by": null,
+      "approved_date": null,
+      "approved_probe_summary_sha256": null,
+      "notes": "100k probe returned FAIL_CONTINGENCY_TRIGGERED with late peaks followed by >14-51% drops in Baseline 1 and Baseline 2 (if_oscillatory_or_non_converged). Uniform 200k escalation does not apply and selective budget increase is forbidden. Single proposed revision: fixed-budget comparison at uniform 100 000 decision steps without asymptotic convergence claim (changes comparison semantics and requires explicit approval prior to training and opening dev/test)."
+    }
+  },
   "env_config": {
     "lanes_count": 4,
     "duration": 40,
