@@ -25,6 +25,7 @@ import subprocess  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
 import time  # noqa: E402
+import traceback  # noqa: E402
 from concurrent.futures import ProcessPoolExecutor, as_completed  # noqa: E402
 from datetime import datetime, timezone  # noqa: E402
 from pathlib import Path  # noqa: E402
@@ -1015,16 +1016,76 @@ def train_main_series(config_path, out_root, *, workers=1, run_ids=None, allow_d
             continue
         todo.append((spec, str(rdir), str(val_cache), env_cfg, dqn_cfg, vc, cfg_sha, gate_info))
 
+    failures = []
+    failures_path = out_root / "failed_runs.json"
+
+    def _write_failures_log():
+        _atomic_write_text(
+            failures_path,
+            to_json({
+                "config_sha256": cfg_sha,
+                "git": gs,
+                "total_selected": len(selected),
+                "total_completed": len(summaries),
+                "total_failed": len(failures),
+                "failures": failures,
+                "updated_at_utc": datetime.now(timezone.utc).isoformat(),
+            }) + "\n",
+        )
+
+    def _record_failure(spec, exc, tb_text):
+        failures.append({
+            "run_id": spec["run_id"],
+            "run_index": int(spec["run_index"]),
+            "arm": spec["arm"],
+            "D": int(spec["D"]),
+            "rho_train": spec.get("rho_train"),
+            "unit_seed": int(spec["unit_seed"]),
+            "error_type": type(exc).__name__,
+            "error": str(exc),
+            "traceback": tb_text,
+            "failed_at_utc": datetime.now(timezone.utc).isoformat(),
+        })
+        _write_failures_log()
+        print(
+            f"[train] FAILED {spec['run_id']} ({len(failures)} failed): "
+            f"{type(exc).__name__}: {exc}",
+            file=sys.stderr, flush=True,
+        )
+
     if todo:
         n_workers = min(max(1, int(workers)), len(todo))
         if n_workers == 1:
             for pl in todo:
-                summaries.append(_train_worker(pl))
+                spec = pl[0]
+                try:
+                    sm = _train_worker(pl)
+                except Exception as exc:
+                    _record_failure(spec, exc, traceback.format_exc())
+                else:
+                    summaries.append(sm)
+                    print(
+                        f"[train] progress {len(summaries)}/{len(selected)} completed "
+                        f"(failed={len(failures)}) | {sm['run_id']}",
+                        flush=True,
+                    )
         else:
             ctx = multiprocessing.get_context("spawn")
             with ProcessPoolExecutor(max_workers=n_workers, mp_context=ctx) as ex:
-                for sm in ex.map(_train_worker, todo):
-                    summaries.append(sm)
+                futs = {ex.submit(_train_worker, pl): pl[0] for pl in todo}
+                for fut in as_completed(futs):
+                    spec = futs[fut]
+                    try:
+                        sm = fut.result()
+                    except Exception as exc:
+                        _record_failure(spec, exc, traceback.format_exc())
+                    else:
+                        summaries.append(sm)
+                        print(
+                            f"[train] progress {len(summaries)}/{len(selected)} completed "
+                            f"(failed={len(failures)}) | {sm['run_id']}",
+                            flush=True,
+                        )
 
     # Also collect any previously completed VALID runs in models_root for full manifest
     seen_ids = {sm["run_id"] for sm in summaries}
@@ -1035,7 +1096,15 @@ def train_main_series(config_path, out_root, *, workers=1, run_ids=None, allow_d
         if valid_sm is not None:
             summaries.append(valid_sm)
 
-    return write_manifest(out_root, cfg, cfg_sha, summaries, gate_info=gate_info)
+    _write_failures_log()
+    manifest, mpath = write_manifest(out_root, cfg, cfg_sha, summaries, gate_info=gate_info)
+    if failures:
+        failed_ids = [f["run_id"] for f in failures]
+        raise RuntimeError(
+            f"{len(failures)} main-series run(s) failed technically ({failed_ids}); "
+            f"completed runs written to {mpath}, failure details recorded in {failures_path}"
+        )
+    return manifest, mpath
 
 
 # ---------------------------------------------------------------------- evaluation with manifest SHA-256

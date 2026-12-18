@@ -172,6 +172,8 @@ def test_mini_main_series_end_to_end_manifest_mode_a_reuse_and_mode_b_independen
     first_sm = json.loads((run_root / "models" / manifest["models"][0]["run_id"] / "summary.json").read_text(encoding="utf-8"))
     assert first_sm["pre_series_gate"]["passed"] is True
     assert first_sm["pre_series_gate"]["gate_verdict"] == "PASS"
+    failed_log = json.loads((run_root / "failed_runs.json").read_text(encoding="utf-8"))
+    assert failed_log["total_failed"] == 0 and failed_log["failures"] == []
 
     # Resume check: re-running train_main_series skips already completed runs identically
     manifest2, _ = train_main_series(cfg_path, run_root, workers=1, allow_dirty=True)
@@ -329,20 +331,30 @@ def test_multiprocess_train_resume_corrupted_exclusion_b1_eval_and_npz_weights_v
 
 
 def test_train_refuses_saved_fail_contingency_triggered_probe_without_starting_training(tmp_path, capsys):
-    """train MUST explicitly fail on the saved FAIL_CONTINGENCY_TRIGGERED probe report
-    (even on a clean commit or with --allow-dirty) and create zero output artifacts."""
+    """train MUST explicitly fail under require_probe_pass on the saved FAIL_CONTINGENCY_TRIGGERED
+    probe report (even on a clean commit or with --allow-dirty) and create zero output artifacts."""
     from experiments.main_series import main as ms_main
 
     saved_probe = json.loads(DEFAULT_PROBE_SUMMARY.read_text(encoding="utf-8"))
     assert saved_probe["gate_verdict"] == "FAIL_CONTINGENCY_TRIGGERED"
     assert saved_probe["all_sufficient"] is False
 
+    base_cfg, _ = load_config(DEFAULT_CONFIG)
+    blocked_cfg = json.loads(json.dumps(base_cfg))
+    blocked_cfg["pre_series_gate"]["mode"] = "require_probe_pass"
+    blocked_cfg["pre_series_gate"]["protocol_revision"]["status"] = "pending_approval"
+    blocked_cfg["pre_series_gate"]["protocol_revision"]["approved_by"] = None
+    blocked_cfg["pre_series_gate"]["protocol_revision"]["approved_date"] = None
+    blocked_cfg["pre_series_gate"]["protocol_revision"]["approved_probe_summary_sha256"] = None
+    blocked_cfg_path = tmp_path / "blocked_main_series.json"
+    blocked_cfg_path.write_text(json.dumps(blocked_cfg), encoding="utf-8")
+
     out_dir = tmp_path / "blocked_main_series"
     with pytest.raises(PreSeriesGateError, match="FAIL_CONTINGENCY_TRIGGERED"):
-        train_main_series(DEFAULT_CONFIG, out_dir, workers=1, allow_dirty=True)
+        train_main_series(blocked_cfg_path, out_dir, workers=1, allow_dirty=True)
     assert not out_dir.exists()
 
-    rc = ms_main(["train", "--config", str(DEFAULT_CONFIG), "--out", str(out_dir)])
+    rc = ms_main(["train", "--config", str(blocked_cfg_path), "--out", str(out_dir)])
     err = capsys.readouterr().err
     assert rc == 2
     assert "FAIL_CONTINGENCY_TRIGGERED" in err
@@ -352,13 +364,13 @@ def test_train_refuses_saved_fail_contingency_triggered_probe_without_starting_t
 
     # `train` has NO CLI flag to override or bypass the probe summary path
     with pytest.raises(SystemExit) as exc_cli:
-        ms_main(["train", "--config", str(DEFAULT_CONFIG), "--out", str(out_dir),
+        ms_main(["train", "--config", str(blocked_cfg_path), "--out", str(out_dir),
                  "--probe-summary", str(DEFAULT_PROBE_SUMMARY)])
     assert exc_cli.value.code == 2
     assert not out_dir.exists()
 
-    # `plan` remains usable for inspection and clearly reports gate=BLOCKED
-    rc_plan = ms_main(["plan", "--config", str(DEFAULT_CONFIG)])
+    # `plan` remains usable for inspection and clearly reports gate=BLOCKED when unapproved
+    rc_plan = ms_main(["plan", "--config", str(blocked_cfg_path)])
     out_plan = capsys.readouterr().out
     assert rc_plan == 0
     assert "gate=BLOCKED" in out_plan and "FAIL_CONTINGENCY_TRIGGERED" in out_plan
@@ -368,7 +380,13 @@ def test_pre_series_probe_gate_guardrails(tmp_path):
     """Verify fail-closed checks: missing report, out-of-repo path escape, tampered PASS / status /
     buffer_ok / actual_steps, budget mismatch, plan hash/panel/budget mismatch, and strict approval
     requirements for approved_fixed_budget_revision."""
-    cfg, _ = load_config(DEFAULT_CONFIG)
+    raw_cfg, _ = load_config(DEFAULT_CONFIG)
+    cfg = json.loads(json.dumps(raw_cfg))
+    cfg["pre_series_gate"]["mode"] = "require_probe_pass"
+    cfg["pre_series_gate"]["protocol_revision"]["status"] = "pending_approval"
+    cfg["pre_series_gate"]["protocol_revision"]["approved_by"] = None
+    cfg["pre_series_gate"]["protocol_revision"]["approved_date"] = None
+    cfg["pre_series_gate"]["protocol_revision"]["approved_probe_summary_sha256"] = None
 
     def _cfg_with_summary(path, **gate_extra):
         c = json.loads(json.dumps(cfg))
